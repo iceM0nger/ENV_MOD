@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+MimeType=application/x-executable;application/x-pie-executable;application/x-sharedlib;application/x-shellscript;application/vnd.appimage;application/x-iso9660-appimage;
+Actions=envmodRun;
+X-KDE-Priority=TopLevel
+
+[Desktop Action envmodRun]
+Name=Run with ENV_MOD
+Icon=org.envmod.gui
+Exec=envmod-open %f

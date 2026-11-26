@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=ENV_MOD
+GenericName=Game Environment Manager
+Comment=Manage environment variables and per-game profiles for Steam, Faugus and native games
+Exec=/usr/bin/python3 envmod-gui-gtk.py
+Icon=org.envmod.gui
+Terminal=false
+Categories=Utility;GTK;
+Keywords=env;environment;variables;proton;wine;steam;faugus;game;profile;launcher;wrapper;
+StartupNotify=true
+StartupWMClass=org.envmod.gui

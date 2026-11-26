@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# Hand-made backups from before git
+old/
+*.tmp
+# Your settings (backup.sh): personal, never published
+backup/

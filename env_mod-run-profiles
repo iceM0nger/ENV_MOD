@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""ENV_MOD launcher wrapper with per-game profiles.
+
+    env_mod-run GAME_COMMAND [ARGUMENTS...]       run a game with its ENV_MOD profile
+    env_mod-run --dry-run GAME_COMMAND [...]      show what would happen, change nothing
+    env_mod-run --test-notify                     send a test desktop notification
+
+How it works
+  1. The game is recognized: Steam (SteamAppId), Faugus (FAUGUSID), otherwise the executable path.
+  2. Its profile is ~/.config/ENV_MOD/profiles/<game>.json. A game without one gets a new profile
+     made from the switches that are ON in ENV_MOD (silently), and that profile is applied.
+  3. A damaged profile shows a desktop notification, is left untouched, and the game starts with
+     your default switches for that launch.
+  4. Nothing here may ever stop a game from starting: every problem falls back to launching it.
+  5. ENVMOD_GAME (the game's name) and ENVMOD_ON (how many switches are ON) are set for the game: the
+     DLSS5 layer shows them as ENV_MOD's small badge in the lower-right corner as the game starts.
+     ENV_MOD -> Preferences -> "Badge in the game" turns this off.
+  6. DLSS5-NR-VKLayer: when VKLayer_DLSS5=1 is ON for the game, its helper is started in the background
+     (if it is not running) and the game's DLSS5 settings, from the "dlss5" part of its profile, are
+     applied: {"start": true, "profile": "<saved DLSS5 profile>", "fg": "keep" | "off" | "2x"}.
+     It runs beside the game and never delays or blocks it.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_DIR = Path(os.environ.get('ENV_MOD_CONFIG_DIR') or (HOME / '.config' / 'ENV_MOD'))
+DATA_FILE = CONFIG_DIR / 'variables.json'
+PROFILES_DIR = CONFIG_DIR / 'profiles'
+STATE_DIR = Path(os.environ.get('XDG_STATE_HOME') or (HOME / '.local' / 'state')) / 'ENV_MOD'
+LOG_FILE = STATE_DIR / 'wrapper.log'
+FAUGUS_GAMES = HOME / '.local' / 'share' / 'faugus-launcher' / 'games.json'
+
+NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+# Commands that merely start the real game; skipped when working out which executable it is.
+PREFIX_COMMANDS = {
+    'gamemoderun', 'mangohud', 'mangoapp', 'prime-run', 'env', 'nice', 'ionice', 'taskset', 'chrt',
+    'nohup', 'setsid', 'time', 'stdbuf', 'steam-run', 'umu-run', 'wine', 'wine64', 'proton',
+}
+PROTON_VERBS = {'run', 'waitforexitandrun', 'runinprefix', 'getcompatpath', 'getnativepath'}
+INTERPRETERS = {'sh', 'bash', 'zsh', 'dash', 'python', 'python3', 'perl'}
+
+
+# --------------------------------------------------------------------------- logging / notifying
+def log(message):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 200_000:
+            LOG_FILE.write_bytes(LOG_FILE.read_bytes()[-100_000:])
+        with open(LOG_FILE, 'a', encoding='utf-8') as f:
+            f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {message}\n')
+    except Exception:
+        pass
+
+
+def notify(title, body):
+    """Desktop notification. Returns the method that worked, or None. Never raises."""
+    log(f'NOTIFY {title} | {body}')
+    attempts = []
+    if shutil.which('notify-send'):
+        attempts.append(('notify-send', ['notify-send', '-a', 'ENV_MOD', '-u', 'normal',
+                                         '-i', 'dialog-warning', '-t', '20000', title, body]))
+    if shutil.which('gdbus'):
+        attempts.append(('gdbus', ['gdbus', 'call', '--session', '--dest', 'org.freedesktop.Notifications',
+                                   '--object-path', '/org/freedesktop/Notifications',
+                                   '--method', 'org.freedesktop.Notifications.Notify',
+                                   'ENV_MOD', '0', 'dialog-warning', title, body, '[]', '{}', '20000']))
+    if shutil.which('kdialog'):
+        attempts.append(('kdialog', ['kdialog', '--title', title, '--passivepopup', body, '20']))
+    for method, cmd in attempts:
+        try:
+            if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0:
+                return method
+        except Exception:
+            continue
+    print(f'ENV_MOD: {title}: {body}', file=sys.stderr)
+    return None
+
+
+# ----------------------------------------------------------------------------- variables.json
+def format_wine_overrides(values):
+    groups = []
+    grouped = {}
+    seen = {}
+
+    for value in values:
+        dlls, separator, mode = value.partition('=')
+        if not separator:
+            continue
+
+        mode = mode.strip()
+        if mode not in grouped:
+            groups.append(mode)
+            grouped[mode] = []
+
+        for dll in dlls.split(','):
+            dll = dll.strip()
+            if not dll:
+                continue
+
+            key = dll.casefold()
+            if key in seen:
+                old_mode, old_dll = seen[key]
+                grouped[old_mode].remove(old_dll)
+            grouped[mode].append(dll)
+            seen[key] = (mode, dll)
+
+    return ';'.join(
+        f"{','.join(grouped[mode])}={mode}"
+        for mode in groups if grouped[mode]
+    )
+
+
+def var_key(item):
+    """Identifies one entry in a profile. WINEDLLOVERRIDES can appear several times, so its value counts."""
+    name = str(item.get('name', '')).strip()
+    return f"{name}={item.get('value', '')}" if name == 'WINEDLLOVERRIDES' else name
+
+
+def load_variables():
+    data = json.loads(DATA_FILE.read_text(encoding='utf-8'))
+    items = data.get('variables') if isinstance(data, dict) else None
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise ValueError('variables.json has no valid "variables" list')
+    return items
+
+
+def default_keys(items):
+    return [var_key(i) for i in items if i.get('enabled')]
+
+
+def build_env(items, enabled, base_env):
+    """enabled: set of profile keys, or None to use the ON/OFF switches in variables.json."""
+    env = dict(base_env)
+    prefix, wine = [], []
+    for item in items:
+        name = str(item.get('name', '')).strip()
+        value = item.get('value', '')
+        value = '' if value is None else str(value)
+        on = bool(item.get('enabled')) if enabled is None else (var_key(item) in enabled)
+        if not on:
+            continue
+        if name == 'game-performance':
+            prefix.append(name)
+            continue
+        if name == 'WINEDLLOVERRIDES':
+            wine.append(value)
+            continue
+        if (not item.get('review') and NAME_RE.fullmatch(name)
+                and '\n' not in value and '\r' not in value):
+            env[name] = value
+    if wine:
+        # keep what the launcher already set; ENV_MOD's entries are applied on top of it
+        existing = [g for g in (base_env.get('WINEDLLOVERRIDES') or '').split(';') if g.strip()]
+        env['WINEDLLOVERRIDES'] = format_wine_overrides(existing + wine)
+    return env, prefix
+
+
+# ------------------------------------------------------------------------------ recognizing games
+def safe(text, limit=60):
+    return re.sub(r'[^A-Za-z0-9._-]+', '-', text).strip('-.')[:limit] or 'game'
+
+
+def steam_name(appid, env):
+    for lib in (env.get('STEAM_COMPAT_LIBRARY_PATHS') or '').split(':'):
+        if not lib:
+            continue
+        try:
+            text = (Path(lib) / f'appmanifest_{appid}.acf').read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        m = re.search(r'"name"\s+"((?:[^"\\]|\\.)*)"', text)
+        if m and m.group(1).strip():
+            return m.group(1).replace('\\"', '"').strip()
+    install = (env.get('STEAM_COMPAT_INSTALL_PATH') or '').strip()
+    return Path(install).name if install else f'Steam game {appid}'
+
+
+def faugus_name(fid):
+    try:
+        games = json.loads(FAUGUS_GAMES.read_text(encoding='utf-8'))
+        if isinstance(games, dict):
+            games = next((v for v in games.values() if isinstance(v, list)), [])
+        for g in games:
+            if isinstance(g, dict) and g.get('gameid') == fid and str(g.get('title', '')).strip():
+                return re.sub(r'^\s*\[\d{4}\]\s*', '', str(g['title'])).strip() or str(g['title']).strip()
+    except Exception:
+        pass
+    return ' '.join(w.capitalize() for w in re.split(r'[-_]+', fid) if w) or fid
+
+
+def find_target(argv):
+    """The first argument that is the actual program, skipping launch helpers like gamemoderun."""
+    i, n = 0, len(argv)
+    after_prefix = False
+    while i < n:
+        tok = argv[i]
+        base = Path(tok).name
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', tok):            # VAR=value (after env)
+            i += 1
+            continue
+        if base == 'gamescope':                                    # gamescope [options] -- program
+            if '--' in argv[i + 1:]:
+                i = argv.index('--', i + 1) + 1
+                after_prefix = False
+                continue
+            return None
+        if base in PREFIX_COMMANDS:
+            after_prefix = True
+            i += 1
+            continue
+        if after_prefix and (tok.startswith('-') or re.fullmatch(r'\d+|0x[0-9a-fA-F]+', tok) or tok in PROTON_VERBS):
+            i += 1
+            continue
+        if base in INTERPRETERS:
+            rest = argv[i + 1:]
+            if any(t == '-c' for t in rest):
+                return None
+            script = next((t for t in rest if not t.startswith('-')), None)
+            return script
+        return tok
+    return None
+
+
+def identify(argv, env):
+    """-> dict(key, source, name, filename, path) or None when the game cannot be recognized."""
+    for var in ('SteamAppId', 'STEAM_COMPAT_APP_ID', 'SteamGameId'):
+        appid = (env.get(var) or '').strip()
+        if appid.isdigit() and appid != '0':
+            return {'key': f'steam:{appid}', 'source': 'steam', 'name': steam_name(appid, env),
+                    'filename': f'steam-{appid}', 'path': ''}
+    fid = (env.get('FAUGUSID') or '').strip()
+    if fid:
+        return {'key': f'faugus:{fid}', 'source': 'faugus', 'name': faugus_name(fid),
+                'filename': f'faugus-{safe(fid)}', 'path': ''}
+    target = find_target(argv)
+    if not target:
+        return None
+    path = target if '/' in target else (shutil.which(target) or target)
+    real = os.path.realpath(path)
+    base = Path(real).name
+    stem = Path(real).stem if Path(real).suffix.lower() in ('.exe', '.sh', '.appimage', '.x86_64') else base
+    digest = hashlib.sha1(real.encode('utf-8')).hexdigest()[:10]
+    return {'key': f'native:{real}', 'source': 'native', 'name': stem or base,
+            'filename': f'native-{digest}-{safe(base)}', 'path': real}
+
+
+# ------------------------------------------------------------------------------------ profiles
+def read_profile(path):
+    """-> ('ok', data) | ('missing', None) | ('corrupt', reason)"""
+    try:
+        raw = path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return 'missing', None
+    except OSError as exc:
+        return 'corrupt', f'cannot read: {exc}'
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        return 'corrupt', f'not valid JSON: {exc}'
+    if not isinstance(data, dict):
+        return 'corrupt', 'top level is not an object'
+    enabled = data.get('enabled')
+    if not isinstance(enabled, list) or not all(isinstance(k, str) for k in enabled):
+        return 'corrupt', '"enabled" is not a list of names'
+    if 'name' in data and not isinstance(data['name'], str):
+        return 'corrupt', '"name" is not text'
+    return 'ok', data
+
+
+def create_profile(path, ident, enabled_keys):
+    """Atomic exclusive create: if two launches race, one wins and the other reads the winner's file."""
+    now = time.strftime('%Y-%m-%dT%H:%M:%S')
+    data = {'version': 1, 'key': ident['key'], 'source': ident['source'], 'name': ident['name'],
+            'path': ident['path'], 'created': now, 'enabled': enabled_keys}
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        try:
+            os.link(tmp, path)
+            return 'created'
+        except FileExistsError:
+            return 'exists'
+    except OSError as exc:
+        log(f'could not create profile {path}: {exc}')
+        return 'failed'
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def game_badge_wanted():
+    """ENV_MOD's "Badge in the game" switch (window.json, on unless switched off)."""
+    try:
+        state = json.loads((CONFIG_DIR / 'window.json').read_text(encoding='utf-8'))
+        return not (isinstance(state, dict) and state.get('game_badge') is False)
+    except Exception:
+        return True
+
+
+# ------------------------------------------------------------------------- DLSS5-NR-VKLayer
+DLSS5_FG = ('keep', 'off', '2x')
+
+
+def dlss5_on(env):
+    """The DLSS5 layer is switched on for this launch (the variables in its manifest)."""
+    return env.get('VKLayer_DLSS5') == '1' or env.get('VKLAYER_DLSS5') == '1'
+
+
+def dlss5_helper(env):
+    found = shutil.which('dlssnr-helper', path=env.get('PATH') or os.defpath)
+    if found:
+        return found
+    local = HOME / '.local' / 'bin' / 'dlssnr-helper'
+    return str(local) if os.access(local, os.X_OK) else (shutil.which('dlssnr-helper') or None)
+
+
+def dlss5_settings(data):
+    """The game's "dlss5" part, checked; anything odd falls back to the default for that field."""
+    raw = data.get('dlss5') if isinstance(data, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    fg = raw.get('fg') if raw.get('fg') in DLSS5_FG else 'keep'
+    profile = raw.get('profile') if isinstance(raw.get('profile'), str) else ''
+    if '/' in profile or profile.startswith('.'):
+        profile = ''
+    return {'start': raw.get('start') is not False, 'profile': profile.strip(), 'fg': fg}
+
+
+def dlss5_command(res):
+    """-> the dlssnr-helper command to run beside the game, or None."""
+    env = res['env']
+    if not dlss5_on(env):
+        return None
+    cfg = dlss5_settings(res.get('data'))
+    if not cfg['start'] and not cfg['profile'] and cfg['fg'] == 'keep':
+        return None
+    helper = dlss5_helper(env)
+    if not helper:
+        return None
+    ident = res.get('ident')
+    cmd = [helper, 'apply', '--game', ident['name'] if ident else 'unrecognized program']
+    if cfg['profile']:
+        cmd += ['--profile', cfg['profile']]
+    if cfg['fg'] != 'keep':
+        cmd += ['--fg', cfg['fg']]
+    if not cfg['start']:
+        cmd.append('--no-start')
+    return cmd
+
+
+def dlss5_run(cmd, base_env):
+    """Runs the command outside the game's process tree, so the helper it starts is not counted as part
+    of the game (Steam would show the game as running until the helper stopped) and does not inherit the
+    game's variables. systemd-run --user gives it the session's own environment; without it, a new
+    session of its own is the next best thing."""
+    path = base_env.get('PATH') or os.defpath
+    if shutil.which('systemd-run'):
+        unit = f'envmod-dlss5-{os.getpid()}-{int(time.time())}'
+        # KillMode=process: when apply returns, the helper it started keeps running.
+        full = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}',
+                '-p', 'KillMode=process', '-E', f'PATH={path}', *cmd]
+        try:
+            subprocess.Popen(full, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            log(f'DLSS5: {" ".join(cmd)} (systemd unit {unit})')
+            return
+        except OSError as exc:
+            log(f'DLSS5: systemd-run failed ({exc}); starting it directly')
+    try:
+        with open(LOG_FILE, 'a', encoding='utf-8') as out:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                             start_new_session=True, env=dict(base_env))
+        log(f'DLSS5: {" ".join(cmd)} (direct)')
+    except OSError as exc:
+        log(f'DLSS5: could not run {cmd[0]}: {exc}')
+
+
+# ------------------------------------------------------------------------------------ main flow
+def prepare(argv, base_env, dry=False):
+    """Works out everything needed to launch. Returns a dict; never raises for expected problems."""
+    res = {'env': dict(base_env), 'prefix': [], 'ident': None, 'status': 'none', 'profile': None,
+           'messages': [], 'variables_ok': True, 'data': None}
+
+    def say(title, body):
+        res['messages'].append((title, body))
+        if not dry:
+            notify(title, body)
+
+    try:
+        items = load_variables()
+    except Exception as exc:
+        res['variables_ok'] = False
+        res['status'] = 'no-variables'
+        say('ENV_MOD cannot read its variables',
+            f'{DATA_FILE}: {exc}. The game starts without ENV_MOD variables.')
+        return res
+
+    ident = identify(argv, base_env)
+    res['ident'] = ident
+    enabled = None
+    if ident is None:
+        res['status'] = 'unrecognized'
+    else:
+        path = PROFILES_DIR / f"{ident['filename']}.json"
+        res['profile'] = path
+        status, data = read_profile(path)
+        if status == 'ok':
+            res['status'] = 'profile'
+            res['data'] = data
+            enabled = set(data['enabled'])
+        elif status == 'missing':
+            keys = default_keys(items)
+            if dry:
+                res['status'] = 'would-create'
+            else:
+                outcome = create_profile(path, ident, keys)
+                if outcome == 'exists':           # another launch created it a moment ago
+                    st2, d2 = read_profile(path)
+                    if st2 == 'ok':
+                        keys = d2['enabled']
+                        res['data'] = d2
+                res['status'] = 'created' if outcome == 'created' else ('profile' if outcome == 'exists' else 'create-failed')
+            enabled = set(keys)
+        else:
+            res['status'] = 'corrupt'
+            say(f"ENV_MOD: profile for \u201c{ident['name']}\u201d is damaged or unreadable",
+                f'{path}\n{data}\nThe game starts with your default switches this time. '
+                f'Open ENV_MOD \u2192 Games to delete the profile; a fresh one is made at the next launch.')
+    env, prefix = build_env(items, enabled, base_env)
+    if ident is not None and game_badge_wanted():
+        saved = (res.get('data') or {}).get('name')   # the name as shown (and maybe renamed) in ENV_MOD
+        env['ENVMOD_GAME'] = saved.strip() if isinstance(saved, str) and saved.strip() else ident['name']
+        on = sum(1 for i in items if (var_key(i) in enabled if enabled is not None else i.get('enabled')))
+        env['ENVMOD_ON'] = str(on)
+    res['env'], res['prefix'] = env, prefix
+    res['enabled'] = enabled
+    return res
+
+
+def local_program(argv, env):
+    """`env_mod-run totk` run inside the game's folder: a bare name that is not a command but is a program
+    right here. The shell would want ./totk; recognizing the game already looks here, so starting it
+    does too. Anything else is left exactly as typed."""
+    cmd = argv[0]
+    if '/' in cmd or shutil.which(cmd, path=env.get('PATH') or os.defpath):
+        return argv
+    if os.path.isfile(cmd) and os.access(cmd, os.X_OK):
+        log(f'"{cmd}" is not a command but a program in {os.getcwd()}; started as ./{cmd}')
+        return ['./' + cmd, *argv[1:]]
+    if os.path.isfile(cmd):
+        print(f'ENV_MOD: {cmd} is here but not executable; make it so with: chmod +x {cmd}', file=sys.stderr)
+    return argv
+
+
+def usable_prefix(prefix):
+    keep = []
+    for cmd in prefix:
+        if shutil.which(cmd):
+            keep.append(cmd)
+        else:
+            log(f'prefix command not found, skipped: {cmd}')
+            notify('ENV_MOD', f'"{cmd}" is switched on but is not installed; the game starts without it.')
+    return keep
+
+
+def describe(res, argv):
+    out = []
+    ident = res['ident']
+    if ident:
+        out.append(f"game      : {ident['name']}  ({ident['source']}, {ident['key']})")
+        out.append(f"profile   : {res['profile']}")
+    else:
+        out.append('game      : not recognized (no Steam/Faugus id, no executable found)')
+    out.append(f"status    : {res['status']}")
+    for title, body in res['messages']:
+        out.append(f'would notify: {title} | {body}')
+    base = os.environ
+    changed = {k: v for k, v in res['env'].items() if base.get(k) != v}
+    out.append(f'variables : {len(changed)} set or changed')
+    for k in sorted(changed):
+        out.append(f'    {k}={changed[k]}')
+    if res['prefix']:
+        out.append('prefix    : ' + ' '.join(res['prefix']))
+    try:
+        dl = dlss5_command(res)
+    except Exception as exc:
+        dl = None
+        out.append(f'dlss5     : error: {exc}')
+    if dl:
+        out.append('dlss5     : ' + ' '.join(dl) + '   (beside the game)')
+    elif dlss5_on(res['env']):
+        out.append('dlss5     : layer on, nothing to start or apply' if dlss5_helper(res['env'])
+                   else 'dlss5     : layer on, but dlssnr-helper is not installed')
+    out.append('command   : ' + ' '.join([*res['prefix'], *argv]))
+    return '\n'.join(out)
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] in (['-h'], ['--help']):
+        print(__doc__)
+        return 0
+    if argv[:1] == ['--test-notify']:
+        method = notify('ENV_MOD test notification', 'If you can read this, profile warnings will reach you.')
+        print(f'notification sent via: {method}' if method else
+              'no desktop notification method worked (see wrapper.log); messages go to the terminal/log only')
+        return 0
+    dry = argv[:1] == ['--dry-run']
+    if dry:
+        argv = argv[1:]
+    if not argv:
+        print('Usage: env_mod-run [--dry-run] GAME_COMMAND [ARGUMENTS...]', file=sys.stderr)
+        return 2
+
+    try:
+        res = prepare(argv, os.environ, dry=dry)
+    except Exception:
+        log('unexpected error:\n' + traceback.format_exc())
+        notify('ENV_MOD internal error', 'The game starts without ENV_MOD variables. Details: ' + str(LOG_FILE))
+        res = {'env': dict(os.environ), 'prefix': [], 'ident': None, 'status': 'error', 'profile': None, 'messages': []}
+
+    if dry:
+        print(describe(res, argv))
+        return 0
+
+    ident = res['ident']
+    log(f"{ident['key'] if ident else 'unrecognized'} \"{ident['name'] if ident else ''}\" "
+        f"profile={res['status']} cmd={argv[0]}")
+    try:
+        dl = dlss5_command(res)
+        if dl:
+            dlss5_run(dl, os.environ)
+    except Exception:
+        log('DLSS5: unexpected error, the game starts anyway:\n' + traceback.format_exc())
+    argv = local_program(argv, res['env'])
+    command = [*usable_prefix(res['prefix']), *argv]
+    try:
+        os.execvpe(command[0], command, res['env'])
+    except FileNotFoundError:
+        print(f'ENV_MOD: command not found: {command[0]}', file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f'ENV_MOD: cannot run {command[0]}: {exc}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

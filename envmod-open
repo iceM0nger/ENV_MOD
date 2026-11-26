@@ -1,0 +1,46 @@
+#!/bin/sh
+# Dolphin's "Run with ENV_MOD": starts a Linux program (ELF, AppImage, .sh, .x86_64) through env_mod-run.
+#
+#   envmod-open /path/to/program [ARGUMENTS...]
+#
+# The program is started from its own folder, as most games expect, and gets its ENV_MOD profile
+# (native-<hash>-<name>.json; a new one is made from your ON switches the first time). When
+# VKLayer_DLSS5=1 is ON in that profile, the DLSS5 helper and settings come with it, as for Steam
+# and Faugus games. Output goes to ~/.local/state/ENV_MOD/last-open.log.
+here=$(dirname "$(readlink -f "$0")")
+state="${XDG_STATE_HOME:-$HOME/.local/state}/ENV_MOD"
+mkdir -p "$state"
+log="$state/last-open.log"
+
+say() {
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a ENV_MOD -i org.envmod.gui "ENV_MOD" "$1"
+    elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --title ENV_MOD --passivepopup "$1" 10
+    fi
+}
+
+[ $# -ge 1 ] || { say "Nothing to run."; exit 1; }
+prog=$(readlink -f "$1"); shift
+if [ ! -f "$prog" ]; then
+    say "Not found: $prog"
+    exit 1
+fi
+name=$(basename "$prog")
+
+if [ ! -x "$prog" ]; then
+    # Downloaded programs often lose their executable bit. Ask once instead of failing silently.
+    if command -v kdialog >/dev/null 2>&1 &&
+       kdialog --title ENV_MOD --yesno "$name is not marked as a program.\n\nMake it executable and run it?"; then
+        chmod +x "$prog" || { say "Could not make $name executable."; exit 1; }
+    else
+        say "$name is not executable (chmod +x)."
+        exit 1
+    fi
+fi
+
+cd "$(dirname "$prog")" || exit 1
+{
+    echo "== $(date '+%F %T') $prog $*"
+} >"$log"
+exec "$here/env_mod-run" "$prog" "$@" >>"$log" 2>&1

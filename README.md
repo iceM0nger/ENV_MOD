@@ -1,0 +1,55 @@
+# ENV_MOD
+
+Per-game environment variables for Linux gaming (Steam, Faugus Launcher, native programs), with a
+GTK4 / libadwaita window.
+
+![ENV_MOD window with its variables and categories](screenshots/main.png)
+
+- **`env_mod-run`** (→ `env_mod-run-profiles`), the launcher wrapper. It recognises the game (Steam app id,
+  Faugus id, or executable path), gives it a profile in `~/.config/ENV_MOD/profiles/` made from your default switches,
+  and starts it with that profile's variables. It never stops a game from starting. `--dry-run` shows what
+  it would do. See `WRAPPER-RECOVERY.md` for hooking it into Steam and Faugus.
+- **`envmod-gui-gtk.py`**, the window:
+  - the variables and their categories;
+  - each game's profile;
+  - a tray icon and start at login;
+  - background opacity, and a header banner in your accent colour.
+- **DLSS5-NR-VKLayer connection.** When `VKLayer_DLSS5=1` is ON for a game, `env_mod-run` starts the
+  DLSS5 helper beside it through `systemd-run --user`, then applies the game's DLSS5 profile and frame
+  generation (`dlssnr-helper apply`). It also sets `ENVMOD_GAME` / `ENVMOD_ON`, which the layer shows as
+  ENV_MOD's small badge in the game.
+
+- **Dolphin: right-click a Linux program → Run with ENV_MOD** (`envmod-open`). It works for ELF programs, AppImages,
+  `.sh` and `.x86_64`. The program starts from its own folder with its profile, which is the same one
+  `env_mod-run ./program` uses in a terminal. Its DLSS5 settings come with it when `VKLayer_DLSS5=1` is ON
+  there. If a downloaded program is not executable, it asks to make it so. Output goes to
+  `~/.local/state/ENV_MOD/last-open.log`.
+
+Install the menu entry, icon and Dolphin action: `./install-envmod-launcher.sh`.
+Dependencies (Arch / CachyOS): `sudo pacman -S python-gobject gtk4 libadwaita`.
+
+## Backup and restore
+
+`./backup.sh` copies everything below into `backup/` in this folder:
+
+- your settings: `~/.config/ENV_MOD`, `~/.config/dlssnr` and `~/.config/dlss5-picture-viewer`;
+- the DLSS5 Picture Viewer's script and menu entry.
+
+`backup/` is ignored by git, so your profiles and paths never end up in this public repository. Keep a copy
+of it somewhere safe (another disk, your NAS, or a private repository of your own). Run `./backup.sh` again
+whenever you change something you want to keep.
+
+## After reinstalling Linux
+
+1. Install the dependencies: `sudo pacman -S python-gobject gtk4 libadwaita mpv`.
+2. Clone this repository (for example to `~/.DEV/.scripts/ENV_MOD`) and put your saved `backup/` folder in it.
+3. Run `./restore.sh` there. It puts every file from `backup/` back. A file that already exists is kept beside the
+   restored one as `NAME.~1~`. If your home folder has a different name now, the paths inside the files are changed
+   to match. Then it installs the menu entry, the icon and the Dolphin action.
+4. Install DLSS5-NR-VKLayer Enhanced (the release package or `meson install`). Check that `runner_path` in
+   `~/.config/dlssnr/config.ini` points at a Proton you have installed again.
+5. Redo the launcher hooks from `WRAPPER-RECOVERY.md` (Steam launch options, the Faugus global wrapper).
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
