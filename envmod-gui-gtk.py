@@ -7,7 +7,7 @@ env_mod-run keeps working unchanged.
 
 Arch / CachyOS dependencies:  sudo pacman -S python-gobject gtk4 libadwaita
 """
-import json, math, os, re, shutil, sys
+import json, math, os, re, shutil, sys, time
 from pathlib import Path
 
 # A settings window doesn't need Vulkan. Disabling it keeps GTK on OpenGL and stops the Vulkan
@@ -194,6 +194,14 @@ row.entry image.edit-icon { opacity: 0; min-width: 0; min-height: 0; -gtk-icon-s
 .envmod-banner .banner-dot { border-radius: 5px; min-width: 9px; min-height: 9px; background-color: rgba(255,255,255,.45); }
 .envmod-banner .banner-dot.on { background-color: #57e389; box-shadow: 0 0 6px #57e389; }
 .envmod-banner image { -gtk-icon-shadow: 0 3px 8px rgba(0,0,0,.35); }
+/* NEW: a softly pulsing accent dot beside recently added variables and game profiles */
+.newmark { margin: 0 6px; }
+.newdot { border-radius: 5px; min-width: 9px; min-height: 9px; background-color: @accent_bg_color;
+    animation: newglow 1.4s ease-in-out infinite alternate; }
+@keyframes newglow {
+    from { box-shadow: 0 0 2px 1px alpha(@accent_bg_color, .35); }
+    to   { box-shadow: 0 0 10px 4px alpha(@accent_bg_color, .95); } }
+.newlabel { font-size: 8pt; font-weight: 900; letter-spacing: 1px; color: @accent_color; }
 '''
 for _k, _v in PALETTE.items():
     CSS += (f'.catdot.cat-{_k} {{ background-color: {_v}; }}\n'
@@ -210,6 +218,22 @@ def make_dot(color):
     dot.add_css_class('catdot')
     dot.add_css_class('cat-' + (color if color in PALETTE else 'gray'))
     return dot
+
+
+NEW_DAYS = 3  # a NEW mark goes when you open or edit the thing, or after this many days
+
+
+def new_badge():
+    box = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+    box.add_css_class('newmark')
+    dot = Gtk.Box(valign=Gtk.Align.CENTER)
+    dot.add_css_class('newdot')
+    label = Gtk.Label(label='NEW')
+    label.add_css_class('newlabel')
+    box.append(dot)
+    box.append(label)
+    box.set_tooltip_text(f'Added recently. The mark goes when you open or edit it, or after {NEW_DAYS} days.')
+    return box
 
 
 def read_state():
@@ -1568,6 +1592,7 @@ class Window(Adw.ApplicationWindow):
         self.scroll_dir = 0
         self.marked_row = None
         self._rebuilding = False
+        self._load_new_marks()
 
         self.set_title('ENV_MOD — Custom Environment Variables')
         self.set_default_size(*load_window_size())
@@ -1754,6 +1779,43 @@ class Window(Adw.ApplicationWindow):
         if not on_vars:
             self.refresh_games()
 
+    # -- NEW marks: {'var:KEY' | 'profile:FILE': when it was added}, kept in window.json --------------
+    def _load_new_marks(self):
+        marks = read_state().get('new_marks')
+        cut = time.time() - NEW_DAYS * 86400
+        self.new_marks = {k: v for k, v in marks.items() if isinstance(v, (int, float)) and v > cut} \
+            if isinstance(marks, dict) else {}
+
+    def is_new(self, key):
+        when = self.new_marks.get(key)
+        return when is not None and when > time.time() - NEW_DAYS * 86400
+
+    def set_new(self, key, on):
+        if on == (key in self.new_marks):
+            return
+        if on:
+            self.new_marks[key] = time.time()
+        else:
+            self.new_marks.pop(key, None)
+        write_state(new_marks=self.new_marks)
+
+    def _note_new_profiles(self, entries):
+        """Profiles that appeared since the last look (env_mod-run makes them at a game's first launch)
+        get a NEW mark. The first time this runs, everything already there counts as seen."""
+        names = sorted(e['path'].name for e in entries)
+        seen = read_state().get('seen_profiles')
+        if not isinstance(seen, list):
+            write_state(seen_profiles=names)
+            return
+        fresh = [n for n in names if n not in seen]
+        for n in fresh:
+            self.new_marks.setdefault('profile:' + n, time.time())
+        gone = [k for k in self.new_marks if k.startswith('profile:') and k[8:] not in names]
+        for k in gone:
+            self.new_marks.pop(k)
+        if fresh or gone or set(seen) != set(names):
+            write_state(seen_profiles=names, new_marks=self.new_marks)
+
     def profile_defaults(self):
         return [var_key(v) for v in self.d['variables'] if v.get('enabled')]
 
@@ -1761,6 +1823,7 @@ class Window(Adw.ApplicationWindow):
         if getattr(self, 'banner', None):
             self.banner.update()
         entries = list_profiles()
+        self._note_new_profiles(entries)
         adj = self.games_scroller.get_vadjustment()
         pos = adj.get_value()
         self.games_list.remove_all()
@@ -1798,6 +1861,8 @@ class Window(Adw.ApplicationWindow):
             n_on = len(set(entry['data']['enabled']) & known)
             row.set_title(esc(profile_title(entry)))
             row.set_subtitle(esc(f'{label} \u00b7 {n_on} of {len(known)} variables on'))
+            if self.is_new('profile:' + entry['path'].name):
+                row.add_suffix(new_badge())
             row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
             row.set_activatable(True)
             row.connect('activated', lambda _r, e=entry: self.open_profile(e))
@@ -1815,6 +1880,9 @@ class Window(Adw.ApplicationWindow):
         return row
 
     def open_profile(self, entry):
+        if self.is_new('profile:' + entry['path'].name):
+            self.set_new('profile:' + entry['path'].name, False)
+            self.refresh_games()
         fresh = read_profile(entry['path'])
         if fresh['status'] != 'ok':
             self.refresh_games()
@@ -2106,6 +2174,8 @@ class Window(Adw.ApplicationWindow):
         row.set_subtitle(esc(x.get('description') or 'No description yet'))
         if not x.get('enabled'):
             row.add_css_class('var-off')
+        if self.is_new('var:' + var_key(x)):
+            row.add_suffix(new_badge())
 
         handle = Gtk.Image.new_from_icon_name('list-drag-handle-symbolic')
         handle.add_css_class('drag-handle')
@@ -2303,8 +2373,10 @@ class Window(Adw.ApplicationWindow):
     def put(self, x, i):
         if i is None:
             self.d['variables'].append(x)
+            self.set_new('var:' + var_key(x), True)
         else:
             old_key, new_key = var_key(self.d['variables'][i]), var_key(x)
+            self.set_new('var:' + old_key, False)  # editing it counts as having seen it
             if old_key != new_key:
                 rewrite_profile_keys({old_key: new_key})  # profiles follow a renamed variable
             self.d['variables'][i] = x
@@ -2328,6 +2400,7 @@ class Window(Adw.ApplicationWindow):
             if i is not None:
                 self.d['variables'].pop(i)
                 key = var_key(x)
+                self.set_new('var:' + key, False)
                 if not any(var_key(v) == key for v in self.d['variables']):
                     rewrite_profile_keys({key: None})  # drop it from profiles so it cannot come back switched on
                 self.rebuild_filter()
@@ -2479,6 +2552,10 @@ class Window(Adw.ApplicationWindow):
             self.alert('Import failed', str(e))
             return
         ensure_categories(d)
+        before = {var_key(v) for v in self.d['variables']}
+        for v in d['variables']:
+            if isinstance(v, dict) and var_key(v) not in before:
+                self.set_new('var:' + var_key(v), True)
         self.d = d
         self.rebuild_filter()
         self.refresh()
