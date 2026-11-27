@@ -941,9 +941,24 @@ SOURCES = {'steam': ('Steam', 'blue'), 'faugus': ('Faugus', 'orange'), 'native':
 
 
 def var_key(item):
-    """Identifies one variable inside a profile (WINEDLLOVERRIDES can repeat, so its value counts)."""
+    """Identifies one variable inside a profile. WINEDLLOVERRIDES and the extra values of a variable
+    ("alt") can share a name, so for them the value counts too. env_mod-run uses the same rule."""
     name = str(item.get('name', '')).strip()
-    return f"{name}={item.get('value', '')}" if name == 'WINEDLLOVERRIDES' else name
+    if name == 'WINEDLLOVERRIDES' or item.get('alt'):
+        return f"{name}={item.get('value', '')}"
+    return name
+
+
+def switch_off_others(variables, keep):
+    """Only one value of a variable can be ON. Switches the others off and returns them."""
+    name = str(keep.get('name', '')).strip()
+    if name == 'WINEDLLOVERRIDES':
+        return []
+    others = [v for v in variables
+              if v is not keep and v.get('enabled') and str(v.get('name', '')).strip() == name]
+    for v in others:
+        v['enabled'] = False
+    return others
 
 
 def read_profile(path):
@@ -1034,6 +1049,7 @@ class ProfileEditor(Adw.Dialog):
         self.data = entry['data']
         self.on_keys = set(self.data['enabled'])
         self.rows = {}
+        self.key_names = {}
         self._busy = False
         self.save_id = None
         self.set_title(profile_title(entry))
@@ -1095,6 +1111,7 @@ class ProfileEditor(Adw.Dialog):
                     row.add_css_class('var-off')
                 row.connect('notify::active', self._on_toggle, key)
                 self.rows[key] = row
+                self.key_names[key] = str(v.get('name', '')).strip()
                 group.add(row)
             page.add(group)
 
@@ -1167,6 +1184,11 @@ class ProfileEditor(Adw.Dialog):
         if row.get_active():
             self.on_keys.add(key)
             row.remove_css_class('var-off')
+            name = self.key_names.get(key)
+            if name != 'WINEDLLOVERRIDES':  # one value per variable: switch the others off
+                for other, other_row in self.rows.items():
+                    if other != key and self.key_names.get(other) == name and other_row.get_active():
+                        other_row.set_active(False)
         else:
             self.on_keys.discard(key)
             row.add_css_class('var-off')
@@ -2351,9 +2373,9 @@ class Window(Adw.ApplicationWindow):
         if x['name'] != 'game-performance' and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', x['name']):
             return 'Invalid name: use letters, numbers and underscores; the first character cannot be a number.'
         duplicate = next((y for j, y in enumerate(self.d['variables'])
-                          if j != i and y['name'] == x['name']), None)
+                          if j != i and y['name'] == x['name'] and y.get('value', '') == x['value']), None)
         if duplicate and x['name'] != 'WINEDLLOVERRIDES':
-            return 'A variable with that name already exists.'
+            return 'This variable already exists with the same value.'
         return None
 
     def add(self):
@@ -2371,6 +2393,15 @@ class Window(Adw.ApplicationWindow):
                      lambda item: self.put(item, i)).present(self)
 
     def put(self, x, i):
+        name = x['name']
+        old = None if i is None else self.d['variables'][i]
+        if name != 'WINEDLLOVERRIDES':
+            if old is not None and old.get('name') == name:
+                if old.get('alt'):
+                    x['alt'] = True
+            elif any(j != i and y.get('name') == name and not y.get('alt')
+                     for j, y in enumerate(self.d['variables'])):
+                x['alt'] = True  # another value of a variable that is already in the list
         if i is None:
             self.d['variables'].append(x)
             self.set_new('var:' + var_key(x), True)
@@ -2380,6 +2411,8 @@ class Window(Adw.ApplicationWindow):
             if old_key != new_key:
                 rewrite_profile_keys({old_key: new_key})  # profiles follow a renamed variable
             self.d['variables'][i] = x
+        if x.get('enabled') and switch_off_others(self.d['variables'], x):
+            self.toast(f'{name}: the other value is now OFF', 4)
         self.rebuild_filter()
         self.refresh(keep_scroll=i is not None)
         self.schedule_save()
@@ -2415,6 +2448,9 @@ class Window(Adw.ApplicationWindow):
             row.remove_css_class('var-off')
         else:
             row.add_css_class('var-off')
+        if on and switch_off_others(self.d['variables'], x):
+            self.toast(f"{x.get('name', '')}: the other value is now OFF", 4)
+            GLib.idle_add(lambda: self.refresh(keep_scroll=True) and False)  # redraw its switch
         self.count.set_text(f'{self.active_count()} active')
         self.schedule_save()
 

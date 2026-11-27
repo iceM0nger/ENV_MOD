@@ -121,9 +121,12 @@ def format_wine_overrides(values):
 
 
 def var_key(item):
-    """Identifies one entry in a profile. WINEDLLOVERRIDES can appear several times, so its value counts."""
+    """Identifies one entry in a profile. WINEDLLOVERRIDES and the extra values of a variable ("alt")
+    can share a name, so for them the value counts too."""
     name = str(item.get('name', '')).strip()
-    return f"{name}={item.get('value', '')}" if name == 'WINEDLLOVERRIDES' else name
+    if name == 'WINEDLLOVERRIDES' or item.get('alt'):
+        return f"{name}={item.get('value', '')}"
+    return name
 
 
 def load_variables():
