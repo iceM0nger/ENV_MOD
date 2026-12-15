@@ -188,6 +188,18 @@ row.entry image.edit-icon { opacity: 0; min-width: 0; min-height: 0; -gtk-icon-s
 @keyframes new-build-glow { from { text-shadow: 0 0 4px alpha(#ffd60a, .55); }
   to { text-shadow: 0 0 10px alpha(#ffd60a, .95), 0 0 18px alpha(#ffb000, .55); } }
 .new-build { color: #ffd60a; animation: new-build-glow 1.6s ease-in-out infinite alternate; }
+/* The title bar, as in the DLSS5 window: a green glow at the left, a faint green sheen fading across and a
+   thin glowing green line along the bottom; a warm glow behind NEW BUILD while one is offered. */
+headerbar.envmod-header { background-image:
+  radial-gradient(ellipse 160px 60px at 60px 50%, alpha(#76b900, .34), transparent),
+  linear-gradient(90deg, alpha(#76b900, .16), alpha(#76b900, .05) 30%, transparent 55%,
+                  alpha(#76b900, .04) 85%, alpha(#76b900, .10));
+  box-shadow: inset 0 -1px alpha(#76b900, .55), 0 1px 6px alpha(#76b900, .25); }
+headerbar.envmod-header.update-offered { background-image:
+  radial-gradient(ellipse 160px 60px at 60px 50%, alpha(#76b900, .34), transparent),
+  radial-gradient(ellipse 130px 50px at 215px 50%, alpha(#ffd60a, .22), transparent),
+  linear-gradient(90deg, alpha(#76b900, .16), alpha(#76b900, .05) 30%, transparent 55%,
+                  alpha(#76b900, .04) 85%, alpha(#76b900, .10)); }
 /* the header banner: white text on the accent-coloured artwork */
 .envmod-banner label { color: white; }
 .envmod-banner .banner-title { font-size: 26pt; font-weight: 900; letter-spacing: 3px;
@@ -2302,6 +2314,9 @@ class UpdateMark(Gtk.MenuButton):
                     notes = notes[:8000] + '\n…'
                 self.notes.set_text(notes or 'No notes came with it.')
             self.set_visible(bool(line))
+            head = getattr(self.win, 'header', None)
+            if head is not None:
+                (head.add_css_class if line else head.remove_css_class)('update-offered')
             if bool(line) != self.told:
                 self.told = bool(line)
                 self.told_at = 0
@@ -2377,6 +2392,8 @@ class Window(Adw.ApplicationWindow):
 
         # Header bar
         header = Adw.HeaderBar()
+        header.add_css_class('envmod-header')
+        self.header = header
         header.set_title_widget(Adw.ViewSwitcher(stack=self.view_stack, policy=Adw.ViewSwitcherPolicy.WIDE))
         self.add_btn = Gtk.Button(child=Adw.ButtonContent(icon_name='list-add-symbolic', label='Add variable'))
         self.add_btn.add_css_class('suggested-action')
