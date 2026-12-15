@@ -465,15 +465,146 @@ def dlss5_first_settings(res):
         log(f'DLSS5: {len(missing)} settings added to the game profile' + ('' if have else ' (its first)'))
 
 
-def dlss5_watch(pid, path):
-    """Run beside the game: when it exits, keep what was changed in the game in its profile, unless the
-    profile says not to ("save_on_exit": false)."""
+# -- the game's exit ----------------------------------------------------------
+# env_mod-run becomes the launch chain (exec), and that chain can outlive the game by minutes: Wine's own
+# processes stay while anything keeps the prefix open -- the program PROTON_REMOTE_DEBUG_CMD opened (a
+# Wine Explorer window on a folder, or a program) never closes by itself. So the game counts as running
+# only while something in the chain is not one of these helpers (the DLSS5 window uses the same list).
+LAUNCH_HELPERS = {
+    # launchers and containers
+    'systemd-inhibit', 'powerprofilesct', 'gamemoderun', 'python3', 'python', 'umu-run', 'srt-bwrap',
+    'bwrap', 'pv-adverb', 'x86_64-linux-gn', 'i386-linux-gnu-', 'steam-runtime-l', 'proton', 'reaper',
+    'sh', 'bash', 'dash', 'env', 'timeout', 'sleep', 'tee', 'cat', 'env_mod-run',
+    # Wine / Proton's own
+    'wineserver', 'wine', 'wine64', 'wine-preloader', 'wine64-preloade', 'start.exe', 'steam.exe',
+    'services.exe', 'winedevice.exe', 'svchost.exe', 'plugplay.exe', 'explorer.exe', 'rpcss.exe',
+    'tabtip.exe', 'xalia.exe', 'lsass.exe', 'conhost.exe', 'rundll32.exe', 'winemenubuilder',
+    'wineboot.exe', 'mscorsvw.exe', 'sihost.exe', 'taskhostw.exe', 'cmd.exe', 'winedbg', 'winedbg.exe'}
+
+
+def proc_read(pid, name):
+    try:
+        with open(f'/proc/{pid}/{name}', 'rb') as f:
+            return f.read()
+    except OSError:
+        return b''
+
+
+def launch_tree(pid):
+    """-> [(pid, comm, cmdline)] for pid and everything under it."""
+    children = {}
+    for entry in os.listdir('/proc'):
+        if not entry.isdigit():
+            continue
+        stat = proc_read(entry, 'stat').decode('utf-8', 'replace')
+        close = stat.rfind(')')
+        if close < 0:
+            continue
+        parts = stat[close + 2:].split()
+        if len(parts) > 1 and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(entry))
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        comm = proc_read(p, 'comm').decode('utf-8', 'replace').strip()
+        if comm:
+            cmd = proc_read(p, 'cmdline').replace(b'\0', b' ').decode('utf-8', 'replace').strip()
+            out.append((p, comm, cmd))
+        todo.extend(children.get(p, []))
+    return out
+
+
+def debug_program(value):
+    """What PROTON_REMOTE_DEBUG_CMD opens: ('folder', None) for a folder (Wine's Explorer on it), else
+    ('program', its process name as /proc shows it)."""
+    value = (value or '').strip()
+    if not value:
+        return None, None
+    first = value.split()[0]
+    if os.path.isdir(os.path.expanduser(first)):
+        return 'folder', None
+    return 'program', os.path.basename(first)[:15]
+
+
+def close_debug_leftovers(pid, debug_value):
+    """The game exited but the chain lives on: close what PROTON_REMOTE_DEBUG_CMD opened, then, if Wine
+    still does not end, end this prefix's Wine (wineserver -k), and as a last step its processes."""
+    kind, name = debug_program(debug_value)
+    targets = []
+    for p, comm, cmd in launch_tree(pid):
+        if kind == 'folder' and comm == 'explorer.exe' and '/desktop' not in cmd:
+            targets.append((p, comm, cmd))
+        elif kind == 'program' and name and comm == name:
+            targets.append((p, comm, cmd))
+    for p, comm, cmd in targets:
+        try:
+            os.kill(p, 15)
+        except OSError:
+            pass
+    if targets:
+        log('the game exited; closed what PROTON_REMOTE_DEBUG_CMD opened: '
+            + ', '.join(f'{c} ({p})' for p, c, _ in targets))
+    for _ in range(8):
+        time.sleep(2)
+        if not os.path.exists(f'/proc/{pid}'):
+            log('Wine ended after the game')
+            return
+    # Still there: Wine's own shutdown for this prefix only.
+    tree = launch_tree(pid)
+    server = next((p for p, comm, _ in tree if comm == 'wineserver'), None)
+    if server:
+        exe = os.path.realpath(f'/proc/{server}/exe')
+        envs = dict(kv.split(b'=', 1) for kv in proc_read(server, 'environ').split(b'\0') if b'=' in kv)
+        prefix = envs.get(b'WINEPREFIX', b'').decode('utf-8', 'replace')
+        if os.path.exists(exe) and prefix:
+            try:
+                subprocess.run([exe, '-k'], env={**os.environ, 'WINEPREFIX': prefix}, timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log(f'Wine did not end after the game: wineserver -k for {prefix}')
+            except (OSError, subprocess.SubprocessError) as exc:
+                log(f'wineserver -k failed: {exc}')
+    for _ in range(5):
+        time.sleep(2)
+        if not os.path.exists(f'/proc/{pid}'):
+            log('Wine ended after the game')
+            return
+    left = [(p, c) for p, c, _ in launch_tree(pid) if c.endswith('.exe') or c == 'wineserver']
+    for p, _c in left:
+        try:
+            os.kill(p, 9)
+        except OSError:
+            pass
+    if left:
+        log('Wine still did not end; stopped: ' + ', '.join(f'{c} ({p})' for p, c in left))
+
+
+def game_watch(pid, path, dlss5, debug_value):
+    """Run beside the game. When the game process is gone (not just the whole chain): save the DLSS5
+    settings changed in the game (unless "save_on_exit": false), and close what PROTON_REMOTE_DEBUG_CMD
+    opened so Wine and the launcher end too."""
     started = time.time()
+    _kind, debug_name = debug_program(debug_value)
+    helpers = LAUNCH_HELPERS | ({debug_name} if debug_name else set())
+    seen = False
+    gone = 0
     while os.path.exists(f'/proc/{pid}'):
+        if any(comm not in helpers for _p, comm, _c in launch_tree(pid)):
+            seen, gone = True, 0
+        elif seen:
+            gone += 1
+            if gone >= 2:
+                break  # the game is gone, Wine is still there
         time.sleep(2)
     ran = time.time() - started
+    if dlss5 and path:
+        dlss5_save_on_exit(path, ran)
+    if debug_value and os.path.exists(f'/proc/{pid}'):
+        close_debug_leftovers(pid, debug_value)
+
+
+def dlss5_save_on_exit(path, ran):
     if ran < 10:
-        log(f'DLSS5: process {pid} ended after {ran:.0f} s, so its settings were not saved '
+        log(f'DLSS5: the game ended after {ran:.0f} s, so its settings were not saved '
             f'(the game may still run under another process)')
         return
     status, data = read_profile(Path(path))
@@ -705,11 +836,13 @@ def main():
         print(f'notification sent via: {method}' if method else
               'no desktop notification method worked (see wrapper.log); messages go to the terminal/log only')
         return 0
-    if argv[:1] == ['--dlss5-watch'] and len(argv) == 3:
+    if argv[:1] == ['--dlss5-watch'] and len(argv) == 3:  # from an older env_mod-run still running
+        argv = ['--game-watch', argv[1], argv[2], '1', '']
+    if argv[:1] == ['--game-watch'] and len(argv) == 5:
         try:
-            dlss5_watch(int(argv[1]), argv[2])
+            game_watch(int(argv[1]), argv[2], argv[3] == '1', argv[4])
         except Exception:
-            log('DLSS5: watcher error:\n' + traceback.format_exc())
+            log('game watcher error:\n' + traceback.format_exc())
         return 0
     dry = argv[:1] == ['--dry-run']
     if dry:
@@ -737,10 +870,12 @@ def main():
         dl = dlss5_command(res)
         if dl:
             dlss5_run(dl, os.environ)
-        if res.get('profile') and res['status'] in ('profile', 'created') and dlss5_usable(res['env']):
-            # This process becomes the game (exec), so its pid lives as long as the game does.
-            dlss5_run([sys.executable, os.path.realpath(__file__), '--dlss5-watch', str(os.getpid()),
-                       str(res['profile'])], os.environ)
+        # This process becomes the launch chain (exec), so its pid lives as long as the game, or longer.
+        save = bool(res.get('profile') and res['status'] in ('profile', 'created') and dlss5_usable(res['env']))
+        debug_value = res['env'].get('PROTON_REMOTE_DEBUG_CMD', '').strip()
+        if save or debug_value:
+            dlss5_run([sys.executable, os.path.realpath(__file__), '--game-watch', str(os.getpid()),
+                       str(res['profile'] or ''), '1' if save else '0', debug_value], os.environ)
     except Exception:
         log('DLSS5: unexpected error, the game starts anyway:\n' + traceback.format_exc())
     argv = local_program(argv, res['env'])

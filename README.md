@@ -72,3 +72,13 @@ window's Settings -> Updates). While a new build is out, a yellow **NEW BUILD** 
 here and in the DLSS5 window: click it to see what changed and **Update now** (a terminal updates both,
 builds, installs and restarts both windows).
 
+## When the game exits
+
+env_mod-run watches each game it starts. The game counts as gone when no real game process is left in the
+launch (Wine's own processes do not count). Then:
+- the DLSS5-NR-VKLayer settings changed in the game are saved into its profile ("Keep the changes made in the
+  game");
+- what `PROTON_REMOTE_DEBUG_CMD` opened is closed (Wine's Explorer window on a folder, or the program), so
+  Wine and the launcher end too instead of staying open; if Wine still does not end, `wineserver -k` ends that
+  prefix only. Every step is written to `~/.local/state/ENV_MOD/wrapper.log`.
+
