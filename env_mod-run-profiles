@@ -503,6 +503,14 @@ def dlss5_settings_file(res, settings):
     return path
 
 
+def dlss5_knows_pid(helper):
+    try:
+        with open(helper, encoding='utf-8', errors='replace') as f:
+            return '--pid)' in f.read()
+    except OSError:
+        return False
+
+
 def dlss5_command(res):
     """-> the dlssnr-helper command to run beside the game, or None."""
     env = res['env']
@@ -529,6 +537,10 @@ def dlss5_command(res):
             log(f'DLSS5: could not write the game\'s settings: {exc}')
     if res.get('profile'):
         cmd += ['--envmod-profile', str(res['profile'])]
+    # This process becomes the game (exec), so the DLSS5 window shows the game only while it runs.
+    # Only for a helper that knows --pid (Enhanced 0.5.7 and later); an older one would refuse the apply.
+    if dlss5_knows_pid(helper):
+        cmd += ['--pid', str(os.getpid())]
     if cfg['fg'] != 'keep':
         cmd += ['--fg', cfg['fg']]
     if not cfg['start']:
