@@ -179,6 +179,7 @@ row.placeholder { opacity: .8; }
 .drag-handle { color: alpha(currentColor, .5); padding: 8px 6px; }
 .drag-handle:hover { color: currentColor; }
 .catdot { border-radius: 7px; min-width: 14px; min-height: 14px; }
+.secicon { opacity: .75; }
 .swatch { border-radius: 14px; min-width: 24px; min-height: 24px; padding: 0; border: 2px solid transparent; background-image: none; }
 .swatch.selected { border-color: alpha(currentColor, .9); }
 /* EntryRow's pencil is noise in a form; keep rows clean */
@@ -215,6 +216,34 @@ for _k, _v in PALETTE.items():
 
 def esc(text):
     return GLib.markup_escape_text(str(text))
+
+
+# A small theme icon before a category's coloured dot (only for the look). Categories are the user's own,
+# so it goes by words in the name; the first known word wins. Symbolic names that Adwaita has.
+CATEGORY_ICONS = [
+    ('dlss', 'starred'), ('proton', 'applications-games'), ('wine', 'applications-games'),
+    ('nvidia', 'video-display'), ('driver', 'video-display'), ('dxvk', 'applications-graphics'),
+    ('vkd3d', 'applications-graphics'), ('vulkan', 'applications-graphics'), ('hdr', 'display-brightness'),
+    ('wayland', 'preferences-desktop-display'), ('gamemode', 'power-profile-performance'),
+    ('performance', 'power-profile-performance'), ('sdl', 'input-gaming'), ('input', 'input-gaming'),
+    ('overlay', 'view-reveal'), ('hud', 'view-reveal'), ('debug', 'utilities-terminal'),
+    ('log', 'utilities-terminal'), ('denuvo', 'channel-secure'), ('audio', 'audio-speakers'),
+    ('linux', 'computer'), ('sort', 'view-more'),
+]
+
+
+def category_icon(name):
+    low = str(name).lower()
+    best = None
+    for word, icon in CATEGORY_ICONS:
+        at = low.find(word)
+        if at >= 0 and (best is None or at < best[0]):
+            best = (at, icon)
+    img = Gtk.Image.new_from_icon_name((best[1] if best else 'view-list') + '-symbolic')
+    img.set_pixel_size(16)
+    img.set_valign(Gtk.Align.CENTER)
+    img.add_css_class('secicon')
+    return img
 
 
 def make_dot(color):
@@ -2812,6 +2841,7 @@ class Window(Adw.ApplicationWindow):
     def make_group(self, c, items):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         head = Gtk.Box(spacing=8, margin_start=4)
+        head.append(category_icon(c['name']))
         head.append(make_dot(c['color']))
         title = Gtk.Label(label=c['name'], xalign=0)
         title.add_css_class('title-4')
