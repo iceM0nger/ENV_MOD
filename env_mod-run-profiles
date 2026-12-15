@@ -471,16 +471,25 @@ def dlss5_watch(pid, path):
     started = time.time()
     while os.path.exists(f'/proc/{pid}'):
         time.sleep(2)
-    if time.time() - started < 10:
-        return  # it never really ran
+    ran = time.time() - started
+    if ran < 10:
+        log(f'DLSS5: process {pid} ended after {ran:.0f} s, so its settings were not saved '
+            f'(the game may still run under another process)')
+        return
     status, data = read_profile(Path(path))
     if status != 'ok':
+        log(f'DLSS5: the game exited but {Path(path).name} could not be read; settings not saved')
         return
     dl = data.get('dlss5') if isinstance(data.get('dlss5'), dict) else {}
     if dl.get('save_on_exit') is False:
+        log('DLSS5: the game exited; "Keep the changes made in the game" is off, nothing saved')
         return
     got = dlss5_current()
-    if got and got != dl.get('settings') and dlss5_store(path, got):
+    if not got:
+        log('DLSS5: the game exited but the current settings could not be read; nothing saved')
+    elif got == dl.get('settings'):
+        log(f'DLSS5: the game exited after {ran / 60:.0f} min; no setting was changed in it')
+    elif dlss5_store(path, got):
         log(f'DLSS5: the game exited; its settings were saved into {Path(path).name}')
 
 
