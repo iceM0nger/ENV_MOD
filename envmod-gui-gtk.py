@@ -366,6 +366,14 @@ def ensure_icon():
             target.write_text(ICON_SVG, encoding='utf-8')
     except OSError:
         return False
+    # The same icon in a yellow glow with a badge: the tray blinks to it while a new build is offered.
+    try:
+        glow = (Path(__file__).resolve().parent / f'{APP_ICON_NAME}-new.svg').read_text(encoding='utf-8')
+        new = target.with_name(f'{APP_ICON_NAME}-new.svg')
+        if not new.exists() or new.read_text(encoding='utf-8') != glow:
+            new.write_text(glow, encoding='utf-8')
+    except OSError:
+        pass
     try:
         theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
         if str(ICON_CACHE_ROOT) not in (theme.get_search_path() or []):
@@ -527,6 +535,10 @@ class Tray:
         self.acquired = False
         self.watcher_up = False
         self.entries = [(1, 'Open ENV_MOD', self.on_open), (2, None, None), (3, 'Quit', self.on_quit)]
+        # A new build is offered (dlssnr-update): the icon blinks between glowing and plain.
+        self.offered = False
+        self.blink_on = True
+        self.blink_id = 0
 
     # -- lifecycle ----------------------------------------------------------
     def start(self):
@@ -608,13 +620,46 @@ class Tray:
         self._set_available(ok)
 
     # -- the icon itself ---------------------------------------------------------
+    def icon_name(self):
+        return APP_ICON_NAME + ('-new' if self.offered and self.blink_on else '')
+
+    def _emit(self, signal, params=None):
+        if self.conn is not None and self.reg_ids:
+            try:
+                self.conn.emit_signal(None, self.ITEM_PATH, 'org.kde.StatusNotifierItem', signal, params)
+            except GLib.Error:
+                pass
+
+    def set_offered(self, offered):
+        if offered == self.offered:
+            return
+        self.offered = offered
+        self.blink_on = True
+        self._emit('NewStatus', GLib.Variant('(s)', ('NeedsAttention' if offered else 'Active',)))
+        self._emit('NewIcon')
+        self._emit('NewAttentionIcon')
+        if offered and not self.blink_id:
+            self.blink_id = GLib.timeout_add(700, self._blink)
+
+    def _blink(self):
+        if not self.offered:
+            self.blink_on = True
+            self.blink_id = 0
+            self._emit('NewIcon')
+            return False
+        self.blink_on = not self.blink_on
+        self._emit('NewIcon')
+        self._emit('NewAttentionIcon')
+        return True
+
     def _item_get(self, _conn, _sender, _path, _iface, name):
         props = {
             'Category': ('s', 'ApplicationStatus'), 'Id': ('s', APP_ID), 'Title': ('s', 'ENV_MOD'),
-            'Status': ('s', 'Active'), 'WindowId': ('u', 0), 'IconThemePath': ('s', str(ICON_CACHE_ROOT)),
-            'IconName': ('s', APP_ICON_NAME), 'IconPixmap': ('a(iiay)', []),
+            'Status': ('s', 'NeedsAttention' if self.offered else 'Active'), 'WindowId': ('u', 0),
+            'IconThemePath': ('s', str(ICON_CACHE_ROOT)),
+            'IconName': ('s', self.icon_name()), 'IconPixmap': ('a(iiay)', []),
             'OverlayIconName': ('s', ''), 'OverlayIconPixmap': ('a(iiay)', []),
-            'AttentionIconName': ('s', ''), 'AttentionIconPixmap': ('a(iiay)', []),
+            'AttentionIconName': ('s', self.icon_name() if self.offered else ''), 'AttentionIconPixmap': ('a(iiay)', []),
             'AttentionMovieName': ('s', ''),
             'ToolTip': ('(sa(iiay)ss)', (APP_ICON_NAME, [], 'ENV_MOD', 'Game environment manager')),
             'ItemIsMenu': ('b', False), 'Menu': ('o', self.MENU_PATH),
@@ -2101,6 +2146,20 @@ def update_headline(st):
     return out
 
 
+def tell_taskbar(offered):
+    """The taskbar: Plasma (and Dock-style launchers) read com.canonical.Unity.LauncherEntry: a badge with
+    a count, and "urgent", which highlights ENV_MOD's button until it goes."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        props = {'count': GLib.Variant('x', 1 if offered else 0),
+                 'count-visible': GLib.Variant('b', offered), 'urgent': GLib.Variant('b', offered)}
+        bus.emit_signal(None, '/org/envmod/gui/launcherentry', 'com.canonical.Unity.LauncherEntry', 'Update',
+                        GLib.Variant('(sa{sv})', ('application://org.envmod.gui.desktop', props)))
+        bus.flush_sync(None)
+    except GLib.Error:
+        pass
+
+
 class UpdateMark(Gtk.MenuButton):
     """NEW BUILD / 0.5.8 available, in the header while a new build is out; hidden otherwise."""
 
@@ -2108,6 +2167,7 @@ class UpdateMark(Gtk.MenuButton):
         super().__init__(valign=Gtk.Align.CENTER, visible=False)
         self.win = win
         self.seen = None
+        self.told = None  # what the taskbar was last told (None: nothing yet)
         self.add_css_class('flat')
         self.label = Gtk.Label(justify=Gtk.Justification.CENTER)
         self.label.add_css_class('caption')
@@ -2181,6 +2241,12 @@ class UpdateMark(Gtk.MenuButton):
                     notes = notes[:8000] + '\n…'
                 self.notes.set_text(notes or 'No notes came with it.')
             self.set_visible(bool(line))
+            if bool(line) != self.told:
+                self.told = bool(line)
+                tell_taskbar(self.told)
+        tray = getattr(self.win.get_application(), 'tray', None) if hasattr(self.win, 'get_application') else None
+        if tray is not None:
+            tray.set_offered(bool(self.told))
         return True
 
 
