@@ -5,7 +5,7 @@ Separate from GOverlay; never edits GOverlay files. Uses the same
 ~/.config/ENV_MOD/variables.json and env.conf as the Qt version, so
 env_mod-run keeps working unchanged.
 
-Arch / CachyOS dependencies:  sudo pacman -S python-gobject gtk4 libadwaita
+Arch / CachyOS dependencies:  pala -S --needed python-gobject gtk4 libadwaita
 """
 import json, math, os, re, shutil, subprocess, sys, time
 from pathlib import Path

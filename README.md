@@ -37,7 +37,7 @@ GTK4 / libadwaita window.
   `~/.local/state/ENV_MOD/last-open.log`.
 
 Install the menu entry, icon and Dolphin action: `./install-envmod-launcher.sh`.
-Dependencies (Arch / CachyOS): `sudo pacman -S python-gobject gtk4 libadwaita`.
+Dependencies (Arch / CachyOS): `pala -S --needed python-gobject gtk4 libadwaita`.
 
 ## Backup and restore
 
@@ -52,7 +52,7 @@ whenever you change something you want to keep.
 
 ## After reinstalling Linux
 
-1. Install the dependencies: `sudo pacman -S python-gobject gtk4 libadwaita mpv`.
+1. Install the dependencies: `pala -S --needed python-gobject gtk4 libadwaita mpv`.
 2. Clone this repository (for example to `~/.DEV/.scripts/ENV_MOD`) and put your saved `backup/` folder in it.
 3. Run `./restore.sh` there. It puts every file from `backup/` back. A file that already exists is kept beside the
    restored one as `NAME.~1~`. If your home folder has a different name now, the paths inside the files are changed
