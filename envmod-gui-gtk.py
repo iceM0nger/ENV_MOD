@@ -649,8 +649,38 @@ class Tray:
         self._set_available(ok)
 
     # -- the icon itself ---------------------------------------------------------
+    # The glowing icon goes as pixels: Plasma looks names up in ENV_MOD's private icon folder through a
+    # cache made before the glowing file was there, and does not find it by name.
+    def glowing(self):
+        return self.offered and self.blink_on
+
     def icon_name(self):
-        return APP_ICON_NAME + ('-new' if self.offered and self.blink_on else '')
+        return '' if self.glowing() else APP_ICON_NAME
+
+    def icon_pixmap(self):
+        if not self.glowing():
+            return []
+        if getattr(self, '_glow_px', None) is None:
+            self._glow_px = []
+            svg = ICON_CACHE_ROOT / 'hicolor' / 'scalable' / 'apps' / f'{APP_ICON_NAME}-new.svg'
+            try:
+                gi.require_version('GdkPixbuf', '2.0')
+                from gi.repository import GdkPixbuf
+                for size in (22, 32, 48, 64):
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_size(str(svg), size, size)
+                    if not pb.get_has_alpha():
+                        pb = pb.add_alpha(False, 0, 0, 0)
+                    w, h, stride, px = pb.get_width(), pb.get_height(), pb.get_rowstride(), pb.get_pixels()
+                    argb = bytearray()
+                    for y in range(h):
+                        row = px[y * stride:y * stride + w * 4]
+                        for x in range(0, w * 4, 4):
+                            r, g, b, a = row[x], row[x + 1], row[x + 2], row[x + 3]
+                            argb += bytes((a, r, g, b))  # SNI: ARGB32 in network byte order
+                    self._glow_px.append((w, h, bytes(argb)))
+            except Exception:
+                self._glow_px = []
+        return self._glow_px
 
     def _emit(self, signal, params=None):
         if self.conn is not None and self.reg_ids:
@@ -686,9 +716,10 @@ class Tray:
             'Category': ('s', 'ApplicationStatus'), 'Id': ('s', APP_ID), 'Title': ('s', 'ENV_MOD'),
             'Status': ('s', 'NeedsAttention' if self.offered else 'Active'), 'WindowId': ('u', 0),
             'IconThemePath': ('s', str(ICON_CACHE_ROOT)),
-            'IconName': ('s', self.icon_name()), 'IconPixmap': ('a(iiay)', []),
+            'IconName': ('s', self.icon_name()), 'IconPixmap': ('a(iiay)', self.icon_pixmap()),
             'OverlayIconName': ('s', ''), 'OverlayIconPixmap': ('a(iiay)', []),
-            'AttentionIconName': ('s', self.icon_name() if self.offered else ''), 'AttentionIconPixmap': ('a(iiay)', []),
+            'AttentionIconName': ('s', self.icon_name() if self.offered else ''),
+            'AttentionIconPixmap': ('a(iiay)', self.icon_pixmap() if self.offered else []),
             'AttentionMovieName': ('s', ''),
             'ToolTip': ('(sa(iiay)ss)', (APP_ICON_NAME, [], 'ENV_MOD', 'Game environment manager')),
             'ItemIsMenu': ('b', False), 'Menu': ('o', self.MENU_PATH),
