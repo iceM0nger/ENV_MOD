@@ -183,6 +183,10 @@ row.placeholder { opacity: .8; }
 .swatch.selected { border-color: alpha(currentColor, .9); }
 /* EntryRow's pencil is noise in a form; keep rows clean */
 row.entry image.edit-icon { opacity: 0; min-width: 0; min-height: 0; -gtk-icon-size: 1px; margin: 0; }
+/* the NEW BUILD mark (the same as the DLSS5 window's): yellow, glowing softly */
+@keyframes new-build-glow { from { text-shadow: 0 0 4px alpha(#ffd60a, .55); }
+  to { text-shadow: 0 0 10px alpha(#ffd60a, .95), 0 0 18px alpha(#ffb000, .55); } }
+.new-build { color: #ffd60a; animation: new-build-glow 1.6s ease-in-out infinite alternate; }
 /* the header banner: white text on the accent-coloured artwork */
 .envmod-banner label { color: white; }
 .envmod-banner .banner-title { font-size: 26pt; font-weight: 900; letter-spacing: 3px;
@@ -2070,6 +2074,116 @@ class HeaderBanner(Gtk.Overlay):
         return GLib.SOURCE_CONTINUE
 
 
+# -- new builds -------------------------------------------------------------
+# dlssnr-update (installed with DLSS5-NR-VKLayer Enhanced) checks both programs and writes one file; this
+# window and the DLSS5 window read it and show the same NEW BUILD mark. Nothing shows without it.
+UPDATE_STATE = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'dlssnr' / 'update.ini'
+UPDATE_NOTES = UPDATE_STATE.parent / 'update-notes.md'
+
+
+def update_tool():
+    own = Path.home() / '.local' / 'bin' / 'dlssnr-update'
+    if os.access(own, os.X_OK):
+        return str(own)
+    return shutil.which('dlssnr-update')
+
+
+def update_headline(st):
+    """The notice's second line, in the same words as dlssnr-update and the DLSS5 window."""
+    out = ''
+    if st.get('vklayer_state') == 'update':
+        v = st.get('vklayer_latest', '')
+        out = f'DLSS5-NR-VKLayer: {v}' if 'commit' in v else f'{v} available'
+    if st.get('envmod_state') == 'update':
+        v = st.get('envmod_latest', '')
+        e = f'ENV_MOD: {v}' if 'commit' in v else f'ENV_MOD {v} available'
+        out = f'{out} · {e}' if out else e
+    return out
+
+
+class UpdateMark(Gtk.MenuButton):
+    """NEW BUILD / 0.5.8 available, in the header while a new build is out; hidden otherwise."""
+
+    def __init__(self, win):
+        super().__init__(valign=Gtk.Align.CENTER, visible=False)
+        self.win = win
+        self.seen = None
+        self.add_css_class('flat')
+        self.label = Gtk.Label(justify=Gtk.Justification.CENTER)
+        self.label.add_css_class('caption')
+        self.label.add_css_class('new-build')
+        self.set_child(self.label)
+        self.set_tooltip_text('A new build is out: click for what changed and to update')
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_start=8, margin_end=8,
+                      margin_top=8, margin_bottom=8)
+        self.head = Gtk.Label(xalign=0)
+        self.head.add_css_class('heading')
+        box.append(self.head)
+        self.notes = Gtk.Label(xalign=0, yalign=0, wrap=True, selectable=True, max_width_chars=90)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                    max_content_height=360, child=self.notes)
+        box.append(scroll)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        check = Gtk.Button(label='Check now')
+        check.connect('clicked', lambda _b: self._run('check', 'Checking for a new build…'))
+        update = Gtk.Button(label='Update now')
+        update.add_css_class('suggested-action')
+        update.set_tooltip_text('Opens a terminal that downloads, builds and installs the new build, '
+                                'then restarts the DLSS5 helper and both windows')
+        update.connect('clicked', self._on_update)
+        buttons.append(check)
+        buttons.append(update)
+        box.append(buttons)
+        self.set_popover(Gtk.Popover(child=box))
+        self.refresh()
+        GLib.timeout_add_seconds(3, self.refresh)
+
+    def _run(self, verb, text):
+        tool = update_tool()
+        if not tool:
+            return
+        try:
+            subprocess.Popen([tool, verb], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            self.win.toast(text)
+        except OSError as exc:
+            self.win.toast(f'Could not run dlssnr-update: {exc}')
+
+    def _on_update(self, _b):
+        self.popdown()
+        self._run('terminal', 'Updating in a terminal; the windows restart when it is done')
+
+    def refresh(self):
+        try:
+            mtime = UPDATE_STATE.stat().st_mtime
+        except OSError:
+            mtime = None
+        if mtime != self.seen:
+            self.seen = mtime
+            st = {}
+            try:
+                for line in UPDATE_STATE.read_text(encoding='utf-8', errors='replace').splitlines():
+                    k, sep, v = line.partition('=')
+                    if sep:
+                        st[k.strip()] = v.strip()
+            except OSError:
+                pass
+            line = update_headline(st) if update_tool() else ''
+            if line:
+                self.label.set_markup('<b>NEW BUILD</b>\n' + GLib.markup_escape_text(line))
+                self.head.set_text('NEW BUILD: ' + line)
+                try:
+                    notes = UPDATE_NOTES.read_text(encoding='utf-8', errors='replace')
+                except OSError:
+                    notes = ''
+                if len(notes) > 8000:
+                    notes = notes[:8000] + '\n…'
+                self.notes.set_text(notes or 'No notes came with it.')
+            self.set_visible(bool(line))
+        return True
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app)
@@ -2137,6 +2251,8 @@ class Window(Adw.ApplicationWindow):
         self.add_btn.set_tooltip_text('Add variable (Ctrl+N)')
         self.add_btn.connect('clicked', lambda _b: self.add())
         header.pack_start(self.add_btn)
+        self.update_mark = UpdateMark(self)
+        header.pack_start(self.update_mark)
         menu = Gio.Menu()
         menu.append('Manage categories\u2026', 'win.categories')
         menu.append('Preferences\u2026', 'win.appearance')
