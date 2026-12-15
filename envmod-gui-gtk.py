@@ -2228,6 +2228,7 @@ class UpdateMark(Gtk.MenuButton):
         self.win = win
         self.seen = None
         self.told = None  # what the taskbar was last told (None: nothing yet)
+        self.told_at = 0
         self.add_css_class('flat')
         self.label = Gtk.Label(justify=Gtk.Justification.CENTER)
         self.label.add_css_class('caption')
@@ -2303,7 +2304,12 @@ class UpdateMark(Gtk.MenuButton):
             self.set_visible(bool(line))
             if bool(line) != self.told:
                 self.told = bool(line)
-                tell_taskbar(self.told)
+                self.told_at = 0
+        # Told on a change, and again every 15 s while a build is offered: one sent at start can come
+        # before Plasma has the window's taskbar button, and is then lost.
+        if self.told is not None and (self.told_at == 0 or (self.told and time.monotonic() - self.told_at > 15)):
+            self.told_at = time.monotonic()
+            tell_taskbar(self.told)
         tray = getattr(self.win.get_application(), 'tray', None) if hasattr(self.win, 'get_application') else None
         if tray is not None:
             tray.set_offered(bool(self.told))
