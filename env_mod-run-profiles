@@ -17,8 +17,11 @@ How it works
      ENV_MOD -> Preferences -> "Badge in the game" turns this off.
   6. DLSS5-NR-VKLayer: when VKLayer_DLSS5=1 is ON for the game, its helper is started in the background
      (if it is not running) and the game's DLSS5 settings, from the "dlss5" part of its profile, are
-     applied: {"start": true, "profile": "<saved DLSS5 profile>", "fg": "keep" | "off" | "2x"}.
-     It runs beside the game and never delays or blocks it.
+     applied: {"start": true, "profile": "<saved DLSS5 profile>", "fg": "keep" | "off" | "2x",
+     "settings": {"set_style": "2", ...}}. "settings" is the game's own copy of every DLSS5 setting (in-game
+     keys and per-pass overrides included), applied after the profile; a game that has them gets them under
+     the DLSS5 window's auto-inject too, without VKLayer_DLSS5=1. It runs beside the game and never delays
+     or blocks it.
 """
 import hashlib
 import json
@@ -338,16 +341,44 @@ def dlss5_settings(data):
     profile = raw.get('profile') if isinstance(raw.get('profile'), str) else ''
     if '/' in profile or profile.startswith('.'):
         profile = ''
-    return {'start': raw.get('start') is not False, 'profile': profile.strip(), 'fg': fg}
+    own = raw.get('settings') if isinstance(raw.get('settings'), dict) else {}
+    own = {k: str(v) for k, v in own.items()
+           if isinstance(k, str) and DLSS5_KEY_RE.fullmatch(k) and DLSS5_VALUE_RE.fullmatch(str(v))}
+    return {'start': raw.get('start') is not False, 'profile': profile.strip(), 'fg': fg, 'settings': own}
+
+
+DLSS5_KEY_RE = re.compile(r'set_[a-z0-9_]+')
+DLSS5_VALUE_RE = re.compile(r'-?[0-9][0-9.eE+-]*|-?\.[0-9]+')
+
+
+def dlss5_auto_inject():
+    """The DLSS5 window's auto-inject is on: the layer is in every Vulkan game, asleep until woken, so a game
+    can use it without VKLayer_DLSS5=1."""
+    base = Path(os.environ.get('XDG_DATA_HOME') or (HOME / '.local' / 'share')) / 'vulkan' / 'implicit_layer.d'
+    try:
+        return any(p.name.startswith('VK_LAYER_NV_dlssnr_auto') for p in base.iterdir())
+    except OSError:
+        return False
+
+
+def dlss5_settings_file(res, settings):
+    """The game's own settings as an ini for dlssnr-helper apply. One file per game, rewritten each launch."""
+    stem = Path(res.get('profile') or 'unrecognized').stem
+    path = STATE_DIR / 'dlss5-settings' / f'{stem}.ini'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('# ENV_MOD: this game\'s own DLSS5-NR-VKLayer settings\n'
+                    + ''.join(f'{k}={v}\n' for k, v in sorted(settings.items())), encoding='utf-8')
+    return path
 
 
 def dlss5_command(res):
     """-> the dlssnr-helper command to run beside the game, or None."""
     env = res['env']
-    if not dlss5_on(env):
-        return None
     cfg = dlss5_settings(res.get('data'))
-    if not cfg['start'] and not cfg['profile'] and cfg['fg'] == 'keep':
+    # A game with its own settings gets them under auto-inject too, where VKLayer_DLSS5 is not needed.
+    if not dlss5_on(env) and not (cfg['settings'] and dlss5_auto_inject()):
+        return None
+    if not cfg['start'] and not cfg['profile'] and cfg['fg'] == 'keep' and not cfg['settings']:
         return None
     helper = dlss5_helper(env)
     if not helper:
@@ -356,6 +387,13 @@ def dlss5_command(res):
     cmd = [helper, 'apply', '--game', ident['name'] if ident else 'unrecognized program']
     if cfg['profile']:
         cmd += ['--profile', cfg['profile']]
+    if cfg['settings']:
+        try:
+            cmd += ['--settings-file', str(dlss5_settings_file(res, cfg['settings']))]
+        except OSError as exc:
+            log(f'DLSS5: could not write the game\'s settings: {exc}')
+    if res.get('profile'):
+        cmd += ['--envmod-profile', str(res['profile'])]
     if cfg['fg'] != 'keep':
         cmd += ['--fg', cfg['fg']]
     if not cfg['start']:

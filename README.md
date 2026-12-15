@@ -18,6 +18,13 @@ GTK4 / libadwaita window.
   DLSS5 helper beside it through `systemd-run --user`, then applies the game's DLSS5 profile and frame
   generation (`dlssnr-helper apply`). It also sets `ENVMOD_GAME` / `ENVMOD_ON`, which the layer shows as
   ENV_MOD's small badge in the game.
+  - **Every DLSS5 setting per game.** A game's profile page has *This game's own settings → Edit…*: every
+    DLSS5-NR-VKLayer setting, in-game keys and per-pass overrides included, laid out like the DLSS5 window and
+    searchable. *Take the current DLSS5 settings* copies what you tuned in the game; *Reset* goes back to the
+    defaults. They are saved in the game's own profile and applied as it starts (also under the DLSS5 window's
+    auto-inject). The games list shows a short summary, e.g. `DLSS5 own settings: Cinematic, 2 passes, FG 2x`.
+    The list of settings comes from the DLSS5 window (`~/.config/dlssnr/settings-schema.json`), so open it once
+    after installing or updating DLSS5-NR-VKLayer. Needs DLSS5-NR-VKLayer Enhanced 0.5.7 or later.
 
 - **Dolphin: right-click a Linux program → Run with ENV_MOD** (`envmod-open`). It works for ELF programs, AppImages,
   `.sh` and `.x86_64`. The program starts from its own folder with its profile, which is the same one

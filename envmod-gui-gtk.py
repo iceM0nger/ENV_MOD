@@ -7,7 +7,7 @@ env_mod-run keeps working unchanged.
 
 Arch / CachyOS dependencies:  sudo pacman -S python-gobject gtk4 libadwaita
 """
-import json, math, os, re, shutil, sys, time
+import json, math, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 # A settings window doesn't need Vulkan. Disabling it keeps GTK on OpenGL and stops the Vulkan
@@ -1040,6 +1040,413 @@ def dlss5_profile_names():
         return []
 
 
+# The game's own copy of every DLSS5-NR-VKLayer setting (in-game keys and per-pass overrides included):
+# "dlss5": {..., "settings": {"set_style": "2", ...}}, the same keys and text as the layer's config.ini.
+# What they are, their names, ranges and choices come from settings-schema.json, which the DLSS5 window
+# writes as it starts, so a setting the layer gains shows up here without a change to ENV_MOD.
+DLSS5_SCHEMA = DLSS5_PROFILES.parent / 'settings-schema.json'
+DLSS5_PAGES = {'info': ('Info', 'dialog-information-symbolic'),
+               'rendering': ('Rendering', 'video-display-symbolic'),
+               'tuning': ('Tuning', 'preferences-system-symbolic'),
+               'inspect': ('Inspect', 'system-search-symbolic'),
+               'settings': ('Settings', 'emblem-system-symbolic')}
+DLSS5_KEY_RE = re.compile(r'set_[a-z0-9_]+')
+DLSS5_VALUE_RE = re.compile(r'-?[0-9][0-9.eE+-]*|-?\.[0-9]+')
+
+
+def dlss5_schema():
+    try:
+        data = json.loads(DLSS5_SCHEMA.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) and isinstance(data.get('settings'), list) else None
+    except (OSError, ValueError):
+        return None
+
+
+def dlss5_clean_settings(raw):
+    """Only set_* keys with plain numbers: the file is passed to the layer as it is."""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: str(v) for k, v in raw.items()
+            if isinstance(k, str) and DLSS5_KEY_RE.fullmatch(k) and DLSS5_VALUE_RE.fullmatch(str(v))}
+
+
+def dlss5_read_ini(path):
+    out = {}
+    try:
+        for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
+            line = line.strip()
+            if line.startswith('set_') and '=' in line:
+                k, v = line.split('=', 1)
+                out[k.strip()] = v.strip().strip('"')
+    except OSError:
+        pass
+    return dlss5_clean_settings(out)
+
+
+def dlss5_tool(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    local = Path.home() / '.local' / 'bin' / name
+    return str(local) if os.access(local, os.X_OK) else None
+
+
+def dlss5_shm_path():
+    for k, v in dlss5_read_config().items():
+        if k == 'shm' and v:
+            return v
+    return f'/tmp/dlssnr-{os.getuid()}/shm.bin'
+
+
+def dlss5_read_config():
+    out = {}
+    try:
+        for line in (DLSS5_PROFILES.parent / 'config.ini').read_text(encoding='utf-8', errors='replace').splitlines():
+            if '=' in line and not line.lstrip().startswith('#'):
+                k, v = line.split('=', 1)
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def dlss5_current_settings():
+    """The settings in effect now: from the running layer's shared memory when there is one, else the
+    last ones the DLSS5 window saved. (map, where they came from)"""
+    tool = dlss5_tool('dlssnr-shmctl')
+    shm = dlss5_shm_path()
+    if tool and os.path.exists(shm):
+        tmp = Path(GLib.get_user_runtime_dir() or '/tmp') / f'envmod-dlss5-{os.getpid()}.ini'
+        try:
+            r = subprocess.run([tool, shm, 'save', str(tmp)], capture_output=True, timeout=5)
+            if r.returncode == 0:
+                got = dlss5_read_ini(tmp)
+                if got:
+                    return got, 'the running DLSS5 layer'
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    got = dlss5_read_ini(DLSS5_PROFILES.parent / 'config.ini')
+    return got, 'the DLSS5 window’s saved settings'
+
+
+def dlss5_defaults(schema):
+    d = schema.get('defaults') if schema else None
+    return dlss5_clean_settings(d) if isinstance(d, dict) else {}
+
+
+def dlss5_key_label(code, schema):
+    try:
+        code = int(float(code))
+    except (TypeError, ValueError):
+        code = 0
+    if not code:
+        return 'None'
+    mods = schema.get('modifiers', {}) if schema else {}
+    names = schema.get('key_names', {}) if schema else {}
+    mask = 0
+    text = ''
+    for m in ('Ctrl', 'Alt', 'Shift', 'Super'):
+        bit = int(mods.get(m, 0) or 0)
+        mask |= bit
+        if bit and code & bit:
+            text += m + '+'
+    return text + names.get(str(code & ~mask), str(code & ~mask))
+
+
+def dlss5_summary(dl, schema):
+    """A few words for the games list: the style, passes and frame generation the game gets."""
+    s = dl.get('settings') if isinstance(dl, dict) else None
+    if not s:
+        prof = dl.get('profile') if isinstance(dl, dict) else ''
+        return f'DLSS5 profile {prof}' if prof else ''
+    by_key = {r.get('key'): r for r in (schema or {}).get('settings', [])}
+
+    def choice(key):
+        row = by_key.get(key) or {}
+        opts = row.get('options') or []
+        try:
+            i = int(float(s.get(key, '')))
+        except ValueError:
+            return None
+        return opts[i] if 0 <= i < len(opts) else None
+    parts = []
+    if s.get('set_enabled') == '0':
+        parts.append('NR off')
+    style = choice('set_style')
+    if style:
+        parts.append(style)
+    if s.get('set_passes'):
+        n = s['set_passes']
+        parts.append(f"{n} pass{'' if n == '1' else 'es'}")
+    fg = choice('set_frame_generation')
+    if fg:
+        parts.append('FG ' + fg)
+    return 'DLSS5 own settings' + (': ' + ', '.join(parts) if parts else '')
+
+
+class Dlss5SettingsDialog(Adw.PreferencesDialog):
+    """Every DLSS5-NR-VKLayer setting for one game, laid out like the DLSS5 window. Saved as you go into the
+    game's profile, which env_mod-run applies as the game starts."""
+
+    def __init__(self, editor, schema):
+        super().__init__()
+        self.editor, self.schema = editor, schema
+        self.settings = editor.dlss5.setdefault('settings', {})
+        self.defaults = dlss5_defaults(schema)
+        self.updaters = []
+        self.busy = False
+        self.capture = None
+        self.set_title(f'DLSS5 settings — {profile_title(editor.entry)}')
+        self.set_search_enabled(True)
+        self.set_content_width(720)
+        self.set_content_height(820)
+
+        pages = {}
+
+        def page_for(section):
+            name = section.split('/', 1)[0]
+            if name not in pages:
+                title, icon = DLSS5_PAGES.get(name, (name.title(), 'applications-system-symbolic'))
+                p = Adw.PreferencesPage(title=title, icon_name=icon)
+                pages[name] = (p, {})
+                if not pages.get('_first'):
+                    pages['_first'] = True
+                    p.add(self._actions_group())
+                self.add(p)
+            return pages[name]
+
+        for row in schema.get('settings', []):
+            if not isinstance(row, dict) or not row.get('key'):
+                continue
+            section = str(row.get('section') or 'settings/Other')
+            page, groups = page_for(section)
+            gtitle = section.split('/', 1)[1] if '/' in section else section
+            if gtitle not in groups:
+                groups[gtitle] = Adw.PreferencesGroup(title=esc(gtitle))
+                page.add(groups[gtitle])
+            w = self._make_row(row)
+            if w:
+                groups[gtitle].add(w)
+        if schema.get('pass_settings'):
+            sec = str(schema['pass_settings'][0].get('section') or 'tuning/Overrides')
+            page, _groups = page_for(sec)
+            page.add(self._pass_group())
+
+        key = Gtk.EventControllerKey()
+        key.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key.connect('key-pressed', self._on_key)
+        self.add_controller(key)
+
+    # -- values ------------------------------------------------------------
+    def get(self, key):
+        return self.settings.get(key, self.defaults.get(key, '0'))
+
+    def put(self, key, value):
+        if self.busy:
+            return
+        self.settings[key] = value
+        self.editor._store_dlss5()
+        self.editor._refresh_dlss5_own()
+
+    @staticmethod
+    def num(text, default=0.0):
+        try:
+            return float(text)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def fmt(v):
+        return ('%.6f' % v).rstrip('0').rstrip('.') if v != int(v) else str(int(v))
+
+    def reload(self):
+        self.busy = True
+        try:
+            for f in self.updaters:
+                f()
+        finally:
+            self.busy = False
+
+    # -- rows --------------------------------------------------------------
+    def _make_row(self, r):
+        key, kind = r['key'], r.get('kind')
+        title, sub = esc(r.get('title') or key), esc((r.get('help') or '').split('\n', 1)[0])
+        lo, hi, step = self.num(r.get('min')), self.num(r.get('max')), self.num(r.get('step'), 1) or 1
+        if kind == 'bool':
+            flip = bool(r.get('flip'))
+            w = Adw.SwitchRow(title=title, subtitle=sub)
+            self.updaters.append(lambda: w.set_active((self.get(key) != '0') != flip))
+            w.connect('notify::active', lambda x, _p: self.put(key, '1' if x.get_active() != flip else '0'))
+        elif kind in ('int', 'float', 'percent'):
+            scale = 100.0 if kind == 'percent' else 1.0
+            w = Adw.SpinRow.new_with_range(lo, hi, step)
+            w.set_title(title)
+            w.set_subtitle(sub)
+            w.set_digits(0 if kind in ('int', 'percent') else (3 if step < 0.01 else 2))
+            self.updaters.append(lambda: w.set_value(self.num(self.get(key)) * scale))
+            w.connect('notify::value', lambda x, _p: self.put(
+                key, str(int(round(x.get_value()))) if kind == 'int' else self.fmt(x.get_value() / scale)))
+        elif kind == 'choice':
+            opts = [str(o) for o in (r.get('options') or [])] or ['0']
+            w = Adw.ComboRow(title=title, subtitle=sub, model=Gtk.StringList.new(opts))
+            self.updaters.append(lambda: w.set_selected(min(max(int(self.num(self.get(key))), 0), len(opts) - 1)))
+            w.connect('notify::selected', lambda x, _p: self.put(key, str(x.get_selected())))
+        elif kind == 'key':
+            w = Adw.ActionRow(title=title, subtitle=sub)
+            btn = Gtk.Button(valign=Gtk.Align.CENTER)
+            btn.set_tooltip_text('Click, then press the key, with Ctrl, Alt, Shift or Super if you want them. '
+                                 'Esc cancels.')
+            clear = Gtk.Button(icon_name='edit-clear-symbolic', valign=Gtk.Align.CENTER, tooltip_text='No key')
+            clear.add_css_class('flat')
+            self.updaters.append(lambda: btn.set_label(dlss5_key_label(self.get(key), self.schema)))
+            btn.connect('clicked', lambda b: self._start_capture(b, key))
+            clear.connect('clicked', lambda _b: (self.put(key, '0'), self.reload()))
+            w.add_suffix(btn)
+            w.add_suffix(clear)
+        else:
+            return None
+        self.reload()
+        return w
+
+    def _pass_group(self):
+        g = Adw.PreferencesGroup(title='Per-pass overrides',
+                                 description='A pass follows the settings above for anything it does not tick.')
+        n = int(self.schema.get('max_passes') or 1)
+        sel = Adw.ComboRow(title='Settings for', model=Gtk.StringList.new([f'Pass {i + 1}' for i in range(n)]))
+        g.add(sel)
+        self.cur_pass = 0
+
+        def pkey(suffix):
+            return f'set_pass_{self.cur_pass}_{suffix}'
+
+        def mask():
+            return int(self.num(self.get(pkey('override_mask'))))
+        for r in self.schema.get('pass_settings', []):
+            suffix, kind, bit = r.get('suffix'), r.get('kind'), int(r.get('bit') or 0)
+            row = Adw.ActionRow(title=esc(r.get('title') or suffix))
+            on = Gtk.CheckButton(valign=Gtk.Align.CENTER, tooltip_text='Override this setting for this pass')
+            row.add_prefix(on)
+            lo, hi, step = self.num(r.get('min')), self.num(r.get('max')), self.num(r.get('step'), 1) or 1
+            if kind in ('float', 'int'):
+                val = Gtk.SpinButton.new_with_range(lo, hi, step)
+                val.set_digits(2 if kind == 'float' else 0)
+                set_v = (lambda v=val, s=suffix: v.set_value(self.num(self.get(pkey(s)))))
+                val.connect('value-changed', lambda v, s=suffix, k=kind: self.put(
+                    pkey(s), str(int(round(v.get_value()))) if k == 'int' else self.fmt(v.get_value())))
+            elif kind == 'choice':
+                val = Gtk.DropDown.new_from_strings([str(o) for o in (r.get('options') or ['0'])])
+                set_v = (lambda v=val, s=suffix: v.set_selected(max(int(self.num(self.get(pkey(s)))), 0)))
+                val.connect('notify::selected', lambda v, _p, s=suffix: self.put(pkey(s), str(v.get_selected())))
+            else:
+                val = Gtk.Switch()
+                set_v = (lambda v=val, s=suffix: v.set_active(self.get(pkey(s)) != '0'))
+                val.connect('notify::active', lambda v, _p, s=suffix: self.put(pkey(s), '1' if v.get_active() else '0'))
+            val.set_valign(Gtk.Align.CENTER)
+            row.add_suffix(val)
+
+            def toggled(c, b=bit):
+                m = mask()
+                self.put(pkey('override_mask'), str(m | b if c.get_active() else m & ~b))
+            on.connect('toggled', toggled)
+            self.updaters.append(lambda o=on, b=bit, f=set_v: (o.set_active(bool(mask() & b)), f()))
+            g.add(row)
+
+        def chosen(c, _p):
+            self.cur_pass = max(c.get_selected(), 0)
+            self.reload()
+        sel.connect('notify::selected', chosen)
+        self.reload()
+        return g
+
+    def _actions_group(self):
+        g = Adw.PreferencesGroup(title='This game',
+                                 description='Applied as the game starts through env_mod-run. Changes here are '
+                                             'saved in the game’s profile right away.')
+        take = Adw.ActionRow(title='Take the current DLSS5 settings',
+                             subtitle='Everything as it is set now, in the game or in the DLSS5 window')
+        b1 = Gtk.Button(label='Take', valign=Gtk.Align.CENTER)
+        b1.connect('clicked', lambda _b: self._take())
+        take.add_suffix(b1)
+        reset = Adw.ActionRow(title='Reset to the defaults', subtitle='Every setting back to DLSS5-NR-VKLayer’s default')
+        b2 = Gtk.Button(label='Reset', valign=Gtk.Align.CENTER)
+        b2.connect('clicked', lambda _b: self._replace(dict(self.defaults), 'Defaults set'))
+        reset.add_suffix(b2)
+        g.add(take)
+        g.add(reset)
+        return g
+
+    def _take(self):
+        got, where = dlss5_current_settings()
+        if not got:
+            self.add_toast(Adw.Toast(title='No DLSS5 settings found: open the DLSS5 window or start the helper first'))
+            return
+        self._replace(got, f'Taken from {where}')
+
+    def _replace(self, values, message):
+        self.settings.clear()
+        self.settings.update(values)
+        self.editor._store_dlss5()
+        self.editor._refresh_dlss5_own()
+        self.reload()
+        self.add_toast(Adw.Toast(title=esc(message)))
+
+    # -- key capture ---------------------------------------------------------
+    def _start_capture(self, btn, key):
+        if self.capture:
+            self.reload()
+        self.capture = (btn, key)
+        btn.set_label('Press a key…')
+
+    def _on_key(self, ctrl, keyval, keycode, state):
+        if not self.capture:
+            return False
+        if keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R, Gdk.KEY_Alt_L, Gdk.KEY_Alt_R, Gdk.KEY_Shift_L,
+                      Gdk.KEY_Shift_R, Gdk.KEY_Super_L, Gdk.KEY_Super_R, Gdk.KEY_Meta_L, Gdk.KEY_Meta_R,
+                      Gdk.KEY_ISO_Level3_Shift):
+            return True
+        btn, key = self.capture
+        self.capture = None
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if keyval == Gdk.KEY_Escape and not mods:
+            self.reload()
+            return True
+        plain = keyval
+        try:  # the key itself, not what Shift makes of it ("," rather than "<")
+            ev = ctrl.get_current_event()
+            ok, k, *_rest = ev.get_display().translate_key(keycode, Gdk.ModifierType(0), ev.get_layout())
+            if ok:
+                plain = k
+        except Exception:
+            pass
+        name = (Gdk.keyval_name(Gdk.keyval_to_upper(plain)) or '').upper().replace('_', '')
+        name = (self.schema.get('gdk_aliases') or {}).get(name, name)
+        codes = {v: int(k) for k, v in (self.schema.get('key_names') or {}).items()}
+        code = codes.get(name)
+        if not code:
+            self.add_toast(Adw.Toast(title='That key cannot be used in game: try F1-F12, a letter, a digit, '
+                                           'or Home/End/Insert/Delete/Page'))
+            self.reload()
+            return True
+        bits = self.schema.get('modifiers') or {}
+        if mods & Gdk.ModifierType.CONTROL_MASK:
+            code |= int(bits.get('Ctrl', 0))
+        if mods & Gdk.ModifierType.ALT_MASK:
+            code |= int(bits.get('Alt', 0))
+        if mods & Gdk.ModifierType.SHIFT_MASK:
+            code |= int(bits.get('Shift', 0))
+        if mods & (Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.META_MASK):
+            code |= int(bits.get('Super', 0))
+        self.put(key, str(code))
+        self.reload()
+        self.add_toast(Adw.Toast(title=esc('Key set: ' + dlss5_key_label(code, self.schema))))
+        return True
+
+
 class ProfileEditor(Adw.Dialog):
     """Edit one game's profile: its name and which variables are ON for it. Saved as you go."""
 
@@ -1125,6 +1532,9 @@ class ProfileEditor(Adw.Dialog):
         self.dlss5 = {'start': raw.get('start') is not False,
                       'profile': raw.get('profile') if isinstance(raw.get('profile'), str) else '',
                       'fg': raw.get('fg') if raw.get('fg') in dict(DLSS5_FG) else 'keep'}
+        own = dlss5_clean_settings(raw.get('settings'))
+        if own:
+            self.dlss5['settings'] = own
         installed = dlss5_installed()
         group = Adw.PreferencesGroup(
             title='DLSS5-NR-VKLayer',
@@ -1156,7 +1566,47 @@ class ProfileEditor(Adw.Dialog):
         fg.set_selected([k for k, _t in DLSS5_FG].index(self.dlss5['fg']))
         fg.connect('notify::selected', self._on_dlss5_fg)
         group.add(fg)
+
+        # Every setting, for this game alone: applied after the profile above, so it wins.
+        self.dlss5_own = Adw.ActionRow(title='This game’s own settings')
+        edit = Gtk.Button(label='Edit…', valign=Gtk.Align.CENTER)
+        edit.add_css_class('suggested-action')
+        edit.connect('clicked', lambda _b: self._open_dlss5_settings())
+        clear = Gtk.Button(icon_name='edit-clear-all-symbolic', valign=Gtk.Align.CENTER,
+                           tooltip_text='Forget this game’s own settings')
+        clear.add_css_class('flat')
+        clear.connect('clicked', lambda _b: self._clear_dlss5_own())
+        self.dlss5_own.add_suffix(edit)
+        self.dlss5_own.add_suffix(clear)
+        self._refresh_dlss5_own()
+        group.add(self.dlss5_own)
         return group
+
+    def _refresh_dlss5_own(self):
+        own = self.dlss5.get('settings') or {}
+        if own:
+            self.dlss5_own.set_subtitle(esc(f'{len(own)} settings saved for this game (every DLSS5 setting, '
+                                            f'in-game keys included). Applied after the profile above.'))
+        else:
+            self.dlss5_own.set_subtitle('None: the game gets the profile above. Edit to give it every DLSS5 '
+                                        'setting of its own, in-game keys included.')
+
+    def _open_dlss5_settings(self):
+        schema = dlss5_schema()
+        if not schema:
+            self.win.toast('Open the DLSS5 window once first: it writes the list of its settings for ENV_MOD', 6)
+            return
+        if not self.dlss5.get('settings'):
+            got, _where = dlss5_current_settings()
+            self.dlss5['settings'] = got or dlss5_defaults(schema)
+            self._store_dlss5()
+            self._refresh_dlss5_own()
+        Dlss5SettingsDialog(self, schema).present(self)
+
+    def _clear_dlss5_own(self):
+        if self.dlss5.pop('settings', None) is not None:
+            self._store_dlss5()
+        self._refresh_dlss5_own()
 
     def _store_dlss5(self):
         self.data['dlss5'] = dict(self.dlss5)
@@ -1882,7 +2332,8 @@ class Window(Adw.ApplicationWindow):
         if entry['status'] == 'ok':
             n_on = len(set(entry['data']['enabled']) & known)
             row.set_title(esc(profile_title(entry)))
-            row.set_subtitle(esc(f'{label} \u00b7 {n_on} of {len(known)} variables on'))
+            dl = dlss5_summary(entry['data'].get('dlss5'), self.dlss5_schema_cache())
+            row.set_subtitle(esc(f'{label} \u00b7 {n_on} of {len(known)} variables on' + (f' \u00b7 {dl}' if dl else '')))
             if self.is_new('profile:' + entry['path'].name):
                 row.add_suffix(new_badge())
             row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
@@ -1900,6 +2351,11 @@ class Window(Adw.ApplicationWindow):
             dele.connect('clicked', lambda _b, e=entry: self.delete_damaged(e))
             row.add_suffix(dele)
         return row
+
+    def dlss5_schema_cache(self):
+        if not hasattr(self, '_dlss5_schema'):
+            self._dlss5_schema = dlss5_schema()
+        return self._dlss5_schema
 
     def open_profile(self, entry):
         if self.is_new('profile:' + entry['path'].name):
