@@ -22,7 +22,11 @@ GTK4 / libadwaita window.
     DLSS5-NR-VKLayer setting, in-game keys and per-pass overrides included, laid out like the DLSS5 window and
     searchable. *Take the current DLSS5 settings* copies what you tuned in the game; *Reset* goes back to the
     defaults. They are saved in the game's own profile and applied as it starts (also under the DLSS5 window's
-    auto-inject). The games list shows a short summary, e.g. `DLSS5 own settings: Cinematic, 2 passes, FG 2x`.
+    auto-inject).
+    - **Automatic:** a game started through env_mod-run, new or with a profile already made, gets the current
+      DLSS5 settings into its profile at its first launch; later launches only add settings a newer
+      DLSS5-NR-VKLayer brought. When the game exits, what you changed in it is saved back into its profile
+      (*Keep the changes made in the game*, on by default, per game). The games list shows a short summary, e.g. `DLSS5 own settings: Cinematic, 2 passes, FG 2x`.
     The list of settings comes from the DLSS5 window (`~/.config/dlssnr/settings-schema.json`), so open it once
     after installing or updating DLSS5-NR-VKLayer. Needs DLSS5-NR-VKLayer Enhanced 0.5.7 or later.
 

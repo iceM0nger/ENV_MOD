@@ -19,9 +19,11 @@ How it works
      (if it is not running) and the game's DLSS5 settings, from the "dlss5" part of its profile, are
      applied: {"start": true, "profile": "<saved DLSS5 profile>", "fg": "keep" | "off" | "2x",
      "settings": {"set_style": "2", ...}}. "settings" is the game's own copy of every DLSS5 setting (in-game
-     keys and per-pass overrides included), applied after the profile; a game that has them gets them under
-     the DLSS5 window's auto-inject too, without VKLayer_DLSS5=1. It runs beside the game and never delays
-     or blocks it.
+     keys and per-pass overrides included), applied after the profile, under the DLSS5 window's auto-inject
+     too (without VKLayer_DLSS5=1; there the helper is not started for you). A profile without them gets
+     the current ones at launch, and later only the ones it lacks; when the game exits, a watcher saves
+     what was changed in it back into the profile unless "save_on_exit" is false. All of it runs beside
+     the game and never delays or blocks it.
 """
 import hashlib
 import json
@@ -361,6 +363,127 @@ def dlss5_auto_inject():
         return False
 
 
+def dlss5_usable(env):
+    """The layer can run in this game: asked for with VKLayer_DLSS5=1, or loaded asleep by auto-inject."""
+    return dlss5_on(env) or dlss5_auto_inject()
+
+
+def dlss5_tool(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    local = HOME / '.local' / 'bin' / name
+    return str(local) if os.access(local, os.X_OK) else None
+
+
+def dlss5_read_ini(path):
+    out = {}
+    try:
+        for line in Path(path).read_text(encoding='utf-8', errors='replace').splitlines():
+            line = line.strip()
+            if line.startswith('set_') and '=' in line:
+                k, v = line.split('=', 1)
+                k, v = k.strip(), v.strip().strip('"')
+                if DLSS5_KEY_RE.fullmatch(k) and DLSS5_VALUE_RE.fullmatch(v):
+                    out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def dlss5_config_dir():
+    return Path(os.environ.get('XDG_CONFIG_HOME') or (HOME / '.config')) / 'dlssnr'
+
+
+def dlss5_current():
+    """Every DLSS5 setting in effect now: from the layer's shared memory, else the DLSS5 window's config.ini."""
+    shm = ''
+    try:
+        for line in (dlss5_config_dir() / 'config.ini').read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('shm='):
+                shm = line[4:].strip()
+    except OSError:
+        pass
+    shm = shm or f'/tmp/dlssnr-{os.getuid()}/shm.bin'
+    tool = dlss5_tool('dlssnr-shmctl')
+    if tool and os.path.exists(shm):
+        tmp = STATE_DIR / f'.dlss5-current-{os.getpid()}.ini'
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            if subprocess.run([tool, shm, 'save', str(tmp)], capture_output=True, timeout=5).returncode == 0:
+                got = dlss5_read_ini(tmp)
+                if got:
+                    return got
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return dlss5_read_ini(dlss5_config_dir() / 'config.ini')
+
+
+def dlss5_store(path, settings):
+    """The game's own DLSS5 settings into its profile; everything else in the file is kept."""
+    status, data = read_profile(Path(path))
+    if status != 'ok':
+        return False
+    dl = data.get('dlss5') if isinstance(data.get('dlss5'), dict) else {}
+    dl['settings'] = dict(settings)
+    data['dlss5'] = dl
+    tmp = Path(path).with_name(f'.{Path(path).name}.{os.getpid()}.tmp')
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        os.replace(tmp, path)
+        return True
+    except OSError as exc:
+        log(f'DLSS5: could not save the game\'s settings into {path}: {exc}')
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def dlss5_first_settings(res):
+    """A game the layer can run in gets the current DLSS5 settings into its profile, new or already made, the
+    same way the profile itself starts as a copy of the defaults; later launches add only what is missing."""
+    if not res.get('profile') or not isinstance(res.get('data'), dict) or not dlss5_usable(res['env']):
+        return
+    have = dlss5_settings(res['data'])['settings']
+    got = dlss5_current()
+    if not got:
+        return
+    # An existing profile keeps its own values; it only gains settings it does not have yet (all of them the
+    # first time, or ones a newer DLSS5-NR-VKLayer added).
+    missing = {k: v for k, v in got.items() if k not in have}
+    if missing and dlss5_store(res['profile'], {**missing, **have}):
+        st, data = read_profile(Path(res['profile']))
+        if st == 'ok':
+            res['data'] = data
+        log(f'DLSS5: {len(missing)} settings added to the game profile' + ('' if have else ' (its first)'))
+
+
+def dlss5_watch(pid, path):
+    """Run beside the game: when it exits, keep what was changed in the game in its profile, unless the
+    profile says not to ("save_on_exit": false)."""
+    started = time.time()
+    while os.path.exists(f'/proc/{pid}'):
+        time.sleep(2)
+    if time.time() - started < 10:
+        return  # it never really ran
+    status, data = read_profile(Path(path))
+    if status != 'ok':
+        return
+    dl = data.get('dlss5') if isinstance(data.get('dlss5'), dict) else {}
+    if dl.get('save_on_exit') is False:
+        return
+    got = dlss5_current()
+    if got and got != dl.get('settings') and dlss5_store(path, got):
+        log(f'DLSS5: the game exited; its settings were saved into {Path(path).name}')
+
+
 def dlss5_settings_file(res, settings):
     """The game's own settings as an ini for dlssnr-helper apply. One file per game, rewritten each launch."""
     stem = Path(res.get('profile') or 'unrecognized').stem
@@ -375,9 +498,12 @@ def dlss5_command(res):
     """-> the dlssnr-helper command to run beside the game, or None."""
     env = res['env']
     cfg = dlss5_settings(res.get('data'))
-    # A game with its own settings gets them under auto-inject too, where VKLayer_DLSS5 is not needed.
-    if not dlss5_on(env) and not (cfg['settings'] and dlss5_auto_inject()):
+    # Under auto-inject too, where VKLayer_DLSS5 is not needed. There the helper is left to the user (the
+    # layer sleeps until they wake it), so it is not started for every game.
+    if not dlss5_usable(env):
         return None
+    if not dlss5_on(env):
+        cfg['start'] = False
     if not cfg['start'] and not cfg['profile'] and cfg['fg'] == 'keep' and not cfg['settings']:
         return None
     helper = dlss5_helper(env)
@@ -408,7 +534,7 @@ def dlss5_run(cmd, base_env):
     session of its own is the next best thing."""
     path = base_env.get('PATH') or os.defpath
     if shutil.which('systemd-run'):
-        unit = f'envmod-dlss5-{os.getpid()}-{int(time.time())}'
+        unit = f'envmod-dlss5-{os.getpid()}-{time.monotonic_ns()}'
         # KillMode=process: when apply returns, the helper it started keeps running.
         full = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}',
                 '-p', 'KillMode=process', '-E', f'PATH={path}', *cmd]
@@ -558,6 +684,12 @@ def main():
         print(f'notification sent via: {method}' if method else
               'no desktop notification method worked (see wrapper.log); messages go to the terminal/log only')
         return 0
+    if argv[:1] == ['--dlss5-watch'] and len(argv) == 3:
+        try:
+            dlss5_watch(int(argv[1]), argv[2])
+        except Exception:
+            log('DLSS5: watcher error:\n' + traceback.format_exc())
+        return 0
     dry = argv[:1] == ['--dry-run']
     if dry:
         argv = argv[1:]
@@ -580,9 +712,14 @@ def main():
     log(f"{ident['key'] if ident else 'unrecognized'} \"{ident['name'] if ident else ''}\" "
         f"profile={res['status']} cmd={argv[0]}")
     try:
+        dlss5_first_settings(res)
         dl = dlss5_command(res)
         if dl:
             dlss5_run(dl, os.environ)
+        if res.get('profile') and res['status'] in ('profile', 'created') and dlss5_usable(res['env']):
+            # This process becomes the game (exec), so its pid lives as long as the game does.
+            dlss5_run([sys.executable, os.path.realpath(__file__), '--dlss5-watch', str(os.getpid()),
+                       str(res['profile'])], os.environ)
     except Exception:
         log('DLSS5: unexpected error, the game starts anyway:\n' + traceback.format_exc())
     argv = local_program(argv, res['env'])

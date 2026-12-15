@@ -1535,11 +1535,13 @@ class ProfileEditor(Adw.Dialog):
         own = dlss5_clean_settings(raw.get('settings'))
         if own:
             self.dlss5['settings'] = own
+        if raw.get('save_on_exit') is False:
+            self.dlss5['save_on_exit'] = False
         installed = dlss5_installed()
         group = Adw.PreferencesGroup(
             title='DLSS5-NR-VKLayer',
-            description='Used when VKLayer_DLSS5 is ON for this game. Applied as the game starts; '
-                        'the settings stay until something else changes them.'
+            description='Used when VKLayer_DLSS5 is ON for this game, or with the DLSS5 window\u2019s auto-inject. '
+                        'Applied as the game starts; the settings stay until something else changes them.'
                         + ('' if installed else ' dlssnr-helper is not installed, so nothing happens yet.'))
 
         start = Adw.SwitchRow(title='Start the helper with this game',
@@ -1580,7 +1582,21 @@ class ProfileEditor(Adw.Dialog):
         self.dlss5_own.add_suffix(clear)
         self._refresh_dlss5_own()
         group.add(self.dlss5_own)
+
+        keep = Adw.SwitchRow(title='Keep the changes made in the game',
+                             subtitle='When the game exits, what you changed in it (keys, passes, style\u2026) is '
+                                      'saved into this game\u2019s own settings')
+        keep.set_active(self.dlss5.get('save_on_exit') is not False)
+        keep.connect('notify::active', self._on_dlss5_keep)
+        group.add(keep)
         return group
+
+    def _on_dlss5_keep(self, row, _pspec):
+        if row.get_active():
+            self.dlss5.pop('save_on_exit', None)
+        else:
+            self.dlss5['save_on_exit'] = False
+        self._store_dlss5()
 
     def _refresh_dlss5_own(self):
         own = self.dlss5.get('settings') or {}
@@ -1588,8 +1604,8 @@ class ProfileEditor(Adw.Dialog):
             self.dlss5_own.set_subtitle(esc(f'{len(own)} settings saved for this game (every DLSS5 setting, '
                                             f'in-game keys included). Applied after the profile above.'))
         else:
-            self.dlss5_own.set_subtitle('None: the game gets the profile above. Edit to give it every DLSS5 '
-                                        'setting of its own, in-game keys included.')
+            self.dlss5_own.set_subtitle('None yet: the game gets the current DLSS5 settings at its next launch '
+                                        'through env_mod-run, or Edit to set them now.')
 
     def _open_dlss5_settings(self):
         schema = dlss5_schema()
