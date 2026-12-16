@@ -2198,6 +2198,36 @@ UPDATE_STATE = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') 
 UPDATE_NOTES = UPDATE_STATE.parent / 'update-notes.md'
 
 
+NEW_BUILD_RUNS = 3  # the build's stamp shows for its first starts, as in the DLSS5 window
+
+
+def build_stamp():
+    """This build: the git commit ENV_MOD runs from (its date in UTC and short hash), else the script's
+    own date. Nothing is built, so the commit is the build."""
+    here = Path(__file__).resolve().parent
+    try:
+        r = subprocess.run(['git', '-C', str(here), 'log', '-1', '--date=format-local:%b %d %Y %H:%M:%S',
+                            '--format=%cd UTC · %h'], capture_output=True, text=True, timeout=3,
+                           env=dict(os.environ, TZ='UTC'))
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        return time.strftime('%b %d %Y %H:%M:%S UTC', time.gmtime(Path(__file__).resolve().stat().st_mtime))
+    except OSError:
+        return ''
+
+
+def count_build_start():
+    """(stamp, start number of this build): a new stamp starts again at 1."""
+    stamp = build_stamp()
+    st = read_state()
+    runs = int(st.get('build_runs', 0) or 0) + 1 if st.get('build') == stamp else 1
+    write_state(build=stamp, build_runs=runs)
+    return stamp, runs
+
+
 def update_tool():
     own = Path.home() / '.local' / 'bin' / 'dlssnr-update'
     if os.access(own, os.X_OK):
@@ -2233,12 +2263,15 @@ def tell_taskbar(offered):
 
 
 class UpdateMark(Gtk.MenuButton):
-    """NEW BUILD / 0.5.8 available, in the header while a new build is out; hidden otherwise."""
+    """NEW BUILD / 0.5.8 available, in the header while a new build is out; else the build's stamp for
+    its first starts after an update (as in the DLSS5 window); hidden otherwise."""
 
     def __init__(self, win):
         super().__init__(valign=Gtk.Align.CENTER, visible=False)
         self.win = win
-        self.seen = None
+        self.stamp, runs = count_build_start()
+        self.fresh = bool(self.stamp) and runs <= NEW_BUILD_RUNS
+        self.seen = -1  # not None: a missing state file (None) must still be read once
         self.told = None  # what the taskbar was last told (None: nothing yet)
         self.told_at = 0
         self.add_css_class('flat')
@@ -2260,7 +2293,7 @@ class UpdateMark(Gtk.MenuButton):
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         check = Gtk.Button(label='Check now')
         check.connect('clicked', lambda _b: self._run('check', 'Checking for a new build…'))
-        update = Gtk.Button(label='Update now')
+        update = self.update_btn = Gtk.Button(label='Update now')
         update.add_css_class('suggested-action')
         update.set_tooltip_text('Opens a terminal that downloads, builds and installs the new build, '
                                 'then restarts the DLSS5 helper and both windows')
@@ -2313,7 +2346,16 @@ class UpdateMark(Gtk.MenuButton):
                 if len(notes) > 8000:
                     notes = notes[:8000] + '\n…'
                 self.notes.set_text(notes or 'No notes came with it.')
-            self.set_visible(bool(line))
+                self.set_tooltip_text('A new build is out: click for what changed and to update')
+            elif self.fresh:
+                self.label.set_markup('<b>NEW BUILD</b>\n' + GLib.markup_escape_text(self.stamp))
+                self.head.set_text('This build: ' + self.stamp)
+                checked = st.get('checked', '')
+                self.notes.set_text(f'No newer build found (checked {checked}).' if checked
+                                    else 'No check for a newer build yet.')
+                self.set_tooltip_text('This build is new on this computer')
+            self.update_btn.set_visible(bool(line))
+            self.set_visible(bool(line) or self.fresh)
             head = getattr(self.win, 'header', None)
             if head is not None:
                 (head.add_css_class if line else head.remove_css_class)('update-offered')

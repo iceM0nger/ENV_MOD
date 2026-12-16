@@ -71,6 +71,8 @@ With DLSS5-NR-VKLayer Enhanced installed, its `dlssnr-update` checks both progra
 window's Settings -> Updates). While a new build is out, a yellow **NEW BUILD** mark shows in the header,
 here and in the DLSS5 window: click it to see what changed and **Update now** (a terminal updates both,
 builds, installs and restarts both windows).
+After an update the mark shows the new build's stamp (the commit's date and short hash) for its first
+three starts, as the DLSS5 window does with its own.
 
 ## When the game exits
 
