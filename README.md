@@ -80,7 +80,8 @@ date and short hash) and the DLSS5-NR-VKLayer build installed with it (version, 
 env_mod-run watches each game it starts. The game counts as gone when no real game process is left in the
 launch (Wine's own processes do not count). Then:
 - the DLSS5-NR-VKLayer settings changed in the game are saved into its profile ("Keep the changes made in the
-  game");
+  game"), except the in-game switches: neural rendering on/off, compare and the OSD. Every
+  game starts with NR on, compare off and the OSD shown, whatever they were when it last closed;
 - what `PROTON_REMOTE_DEBUG_CMD` opened is closed (Wine's Explorer window on a folder, or the program), so
   Wine and the launcher end too instead of staying open; if Wine still does not end, `wineserver -k` ends that
   prefix only. Every step is written to `~/.local/state/ENV_MOD/wrapper.log`.

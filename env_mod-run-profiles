@@ -424,8 +424,20 @@ def dlss5_current():
     return dlss5_read_ini(dlss5_config_dir() / 'config.ini')
 
 
+# The in-game switches: neural rendering on/off, compare and the OSD. They are how this session looks, not
+# how the game is set up, so they are never kept in a game's profile, and every game starts with them in
+# these states. (Kept, a game closed with NR off started the next time with NR off, and with it no OSD,
+# no badge and no ENV_MOD logo, until NR was switched on again.)
+DLSS5_SESSION = {'set_enabled': '1', 'set_compare': '0', 'set_osd': '1'}
+
+
+def dlss5_without_session(settings):
+    return {k: v for k, v in (settings or {}).items() if k not in DLSS5_SESSION}
+
+
 def dlss5_store(path, settings):
     """The game's own DLSS5 settings into its profile; everything else in the file is kept."""
+    settings = dlss5_without_session(settings)
     status, data = read_profile(Path(path))
     if status != 'ok':
         return False
@@ -457,7 +469,7 @@ def dlss5_first_settings(res):
         return
     # An existing profile keeps its own values; it only gains settings it does not have yet (all of them the
     # first time, or ones a newer DLSS5-NR-VKLayer added).
-    missing = {k: v for k, v in got.items() if k not in have}
+    missing = {k: v for k, v in dlss5_without_session(got).items() if k not in have}
     if missing and dlss5_store(res['profile'], {**missing, **have}):
         st, data = read_profile(Path(res['profile']))
         if st == 'ok':
@@ -618,7 +630,7 @@ def dlss5_save_on_exit(path, ran):
     got = dlss5_current()
     if not got:
         log('DLSS5: the game exited but the current settings could not be read; nothing saved')
-    elif got == dl.get('settings'):
+    elif dlss5_without_session(got) == dlss5_without_session(dl.get('settings')):
         log(f'DLSS5: the game exited after {ran / 60:.0f} min; no setting was changed in it')
     elif dlss5_store(path, got):
         log(f'DLSS5: the game exited; its settings were saved into {Path(path).name}')
@@ -629,6 +641,7 @@ def dlss5_settings_file(res, settings):
     stem = Path(res.get('profile') or 'unrecognized').stem
     path = STATE_DIR / 'dlss5-settings' / f'{stem}.ini'
     path.parent.mkdir(parents=True, exist_ok=True)
+    settings = {**dlss5_without_session(settings), **DLSS5_SESSION}
     path.write_text('# ENV_MOD: this game\'s own DLSS5-NR-VKLayer settings\n'
                     + ''.join(f'{k}={v}\n' for k, v in sorted(settings.items())), encoding='utf-8')
     return path
