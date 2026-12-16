@@ -2281,14 +2281,16 @@ class UpdateMark(Gtk.MenuButton):
         self.set_child(self.label)
         self.set_tooltip_text('A new build is out: click for what changed and to update')
 
+        # One size whatever it says (as in the DLSS5 window): a wrapping label in a scrolled window asks for
+        # a narrow column, so the popover shrank to a tall strip when notes came in.
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_start=8, margin_end=8,
-                      margin_top=8, margin_bottom=8)
-        self.head = Gtk.Label(xalign=0)
+                      margin_top=8, margin_bottom=8, width_request=640)
+        self.head = Gtk.Label(xalign=0, wrap=True)
         self.head.add_css_class('heading')
         box.append(self.head)
         self.notes = Gtk.Label(xalign=0, yalign=0, wrap=True, selectable=True, max_width_chars=90)
-        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
-                                    max_content_height=360, child=self.notes)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, height_request=260, vexpand=True,
+                                    child=self.notes)
         box.append(scroll)
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         check = Gtk.Button(label='Check now')
