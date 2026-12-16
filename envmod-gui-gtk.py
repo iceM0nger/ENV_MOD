@@ -2219,13 +2219,36 @@ def build_stamp():
         return ''
 
 
+def vklayer_stamp():
+    """The DLSS5-NR-VKLayer build installed on this computer, from the stamp its installer writes
+    (~/.config/dlssnr/installed.ini): 'VKLayer 0.5.20 · 2026-12-16 13:17 · ebd6ee7', or '' without one."""
+    base = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+    kv = {}
+    try:
+        for line in (base / 'dlssnr' / 'installed.ini').read_text(encoding='utf-8', errors='replace').splitlines():
+            k, sep, v = line.partition('=')
+            if sep:
+                kv[k.strip()] = v.strip()
+    except OSError:
+        return ''
+    parts = [f"VKLayer {kv['version']}" if kv.get('version') else 'VKLayer']
+    if kv.get('installed'):
+        parts.append(kv['installed'][:16])
+    if kv.get('commit'):
+        parts.append(kv['commit'][:7])
+    return ' · '.join(parts) if len(parts) > 1 else ''
+
+
 def count_build_start():
-    """(stamp, start number of this build): a new stamp starts again at 1."""
-    stamp = build_stamp()
+    """(ENV_MOD stamp, its start number, VKLayer stamp, its start number): each counts its own starts of this
+    window, and a new stamp starts again at 1. Both show NEW BUILD for their first NEW_BUILD_RUNS starts,
+    so an update of either program is marked here."""
+    stamp, vk = build_stamp(), vklayer_stamp()
     st = read_state()
     runs = int(st.get('build_runs', 0) or 0) + 1 if st.get('build') == stamp else 1
-    write_state(build=stamp, build_runs=runs)
-    return stamp, runs
+    vk_runs = (int(st.get('vk_build_runs', 0) or 0) + 1 if st.get('vk_build') == vk else 1) if vk else 0
+    write_state(build=stamp, build_runs=runs, vk_build=vk, vk_build_runs=vk_runs)
+    return stamp, runs, vk, vk_runs
 
 
 def update_tool():
@@ -2269,8 +2292,18 @@ class UpdateMark(Gtk.MenuButton):
     def __init__(self, win):
         super().__init__(valign=Gtk.Align.CENTER, visible=False)
         self.win = win
-        self.stamp, runs = count_build_start()
-        self.fresh = bool(self.stamp) and runs <= NEW_BUILD_RUNS
+        own, runs, vk, vk_runs = count_build_start()
+        # What is new on this computer: ENV_MOD's own build, the VKLayer's, or both.
+        fresh, short = [], []
+        if own and runs <= NEW_BUILD_RUNS:
+            fresh.append('ENV_MOD ' + own)
+            short.append(own if not (vk and 1 <= vk_runs <= NEW_BUILD_RUNS) else 'ENV_MOD ' + own.split(' · ')[-1])
+        if vk and 1 <= vk_runs <= NEW_BUILD_RUNS:
+            fresh.append(vk)
+            short.append(vk.split(' · ')[0])
+        self.stamp = '; '.join(fresh)       # the popover's line
+        self.short = ' · '.join(short)      # the header mark's second line
+        self.fresh = bool(fresh)
         self.seen = -1  # not None: a missing state file (None) must still be read once
         self.told = None  # what the taskbar was last told (None: nothing yet)
         self.told_at = 0
@@ -2350,8 +2383,8 @@ class UpdateMark(Gtk.MenuButton):
                 self.notes.set_text(notes or 'No notes came with it.')
                 self.set_tooltip_text('A new build is out: click for what changed and to update')
             elif self.fresh:
-                self.label.set_markup('<b>NEW BUILD</b>\n' + GLib.markup_escape_text(self.stamp))
-                self.head.set_text('This build: ' + self.stamp)
+                self.label.set_markup('<b>NEW BUILD</b>\n' + GLib.markup_escape_text(self.short))
+                self.head.set_text('New on this computer: ' + self.stamp)
                 checked = st.get('checked', '')
                 self.notes.set_text(f'No newer build found (checked {checked}).' if checked
                                     else 'No check for a newer build yet.')

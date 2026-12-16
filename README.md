@@ -71,8 +71,9 @@ With DLSS5-NR-VKLayer Enhanced installed, its `dlssnr-update` checks both progra
 window's Settings -> Updates). While a new build is out, a yellow **NEW BUILD** mark shows in the header,
 here and in the DLSS5 window: click it to see what changed and **Update now** (a terminal updates both,
 builds, installs and restarts both windows).
-After an update the mark shows the new build's stamp (the commit's date and short hash) for its first
-three starts, as the DLSS5 window does with its own.
+After an update the mark shows what is new for its first three starts: ENV_MOD's own build (the commit's
+date and short hash) and the DLSS5-NR-VKLayer build installed with it (version, from
+`~/.config/dlssnr/installed.ini`), each counted on its own, so an update of either one is marked here.
 
 ## When the game exits
 
